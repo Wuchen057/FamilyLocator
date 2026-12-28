@@ -1,0 +1,25 @@
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# HarmonyOS
+harmonyos/.hvigor/
+harmonyos/build/
+harmonyos/oh_modules/
+harmonyos/entry/build/
+harmonyos/entry/oh_modules/
+harmonyos/.sign/
+*.p12
+*.cer
+*.p7b
+*.csr
+
+# Android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.keystore
+*.jks

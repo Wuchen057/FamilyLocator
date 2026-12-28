@@ -1,0 +1,28 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "家庭定位主模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "跨品牌家庭位置共享"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "家庭定位"
+    },
+    {
+      "name": "location_reason",
+      "value": "用于获取当前设备位置并同步给家人"
+    },
+    {
+      "name": "approx_location_reason",
+      "value": "用于辅助定位当前设备所在区域"
+    },
+    {
+      "name": "bg_location_reason",
+      "value": "用于在应用退到后台或锁屏时持续向家人共享位置"
+    }
+  ]
+}

@@ -1,0 +1,677 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>家庭守护地图</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; user-select: none; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #EAEFF5; font-family: -apple-system, BlinkMacSystemFont, "HarmonyOS Sans SC", "PingFang SC", sans-serif; }
+  #map { position: relative; width: 100%; height: 100%; overflow: hidden; touch-action: none; }
+  #tile-layer, #label-layer, #marker-layer {
+    position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none;
+  }
+  #marker-layer { pointer-events: auto; }
+  .tile {
+    position: absolute;
+    width: 256px;
+    height: 256px;
+    image-rendering: -webkit-optimize-contrast;
+    pointer-events: none;
+    will-change: transform;
+  }
+  .marker-wrap {
+    position: absolute;
+    transform: translate(-50%, -100%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    cursor: pointer;
+    z-index: 10;
+    transition: z-index 0s;
+  }
+  .marker-wrap.selected { z-index: 50; }
+  .marker-label {
+    background: rgba(255, 255, 255, 0.96);
+    color: #1F2937;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 999px;
+    white-space: nowrap;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.16);
+    margin-bottom: 6px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    border: 1.5px solid rgba(255,255,255,0.9);
+  }
+  .marker-wrap.selected .marker-label {
+    background: #0A59F7;
+    color: #FFFFFF;
+    border-color: #FFFFFF;
+  }
+  .batt-chip {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: #ECFDF5;
+    color: #059669;
+  }
+  .batt-chip.low { background: #FEF2F2; color: #DC2626; }
+  .marker-wrap.selected .batt-chip { background: rgba(255,255,255,0.22); color: #FFFFFF; }
+
+  .pin-core {
+    position: relative;
+    width: 40px;
+    height: 40px;
+    border-radius: 50% 50% 50% 0;
+    transform: rotate(-45deg);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 6px 14px rgba(0,0,0,0.28);
+    border: 3px solid #FFFFFF;
+  }
+  .pin-text {
+    transform: rotate(45deg);
+    color: #FFFFFF;
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 1;
+  }
+  .pulse-ring {
+    position: absolute;
+    bottom: -6px;
+    width: 24px;
+    height: 12px;
+    border-radius: 50%;
+    opacity: 0.45;
+    animation: pulse 2s ease-out infinite;
+    pointer-events: none;
+  }
+  @keyframes pulse {
+    0% { transform: scale(0.7); opacity: 0.65; }
+    100% { transform: scale(2.1); opacity: 0; }
+  }
+  .detail-popup {
+    position: absolute;
+    bottom: 58px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: rgba(255,255,255,0.98);
+    border-radius: 14px;
+    padding: 10px 14px;
+    min-width: 190px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.2);
+    font-size: 12px;
+    color: #374151;
+    line-height: 1.6;
+    display: none;
+    pointer-events: auto;
+  }
+  .marker-wrap.selected .detail-popup { display: block; }
+  .detail-title { font-size: 13px; font-weight: 700; color: #111827; margin-bottom: 2px; }
+  .detail-sub { font-size: 11px; color: #6B7280; }
+  #provider-badge {
+    position: absolute;
+    left: 12px;
+    bottom: 10px;
+    background: rgba(255,255,255,0.82);
+    backdrop-filter: blur(6px);
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 10px;
+    color: #4B5563;
+    pointer-events: none;
+    z-index: 60;
+  }
+</style>
+</head>
+<body>
+<div id="map">
+  <div id="tile-layer"></div>
+  <div id="label-layer"></div>
+  <div id="marker-layer"></div>
+  <div id="provider-badge">高德标准地图</div>
+</div>
+
+<script>
+(function() {
+  // ==================== 坐标系精确转换 ====================
+  const PI = Math.PI;
+  const X_PI = PI * 3000.0 / 180.0;
+  const AXIS = 6378245.0;
+  const EE = 0.00669342162296594323;
+
+  function outOfChina(lat, lon) {
+    return lon < 72.004 || lon > 137.8347 || lat < 0.8293 || lat > 55.8271;
+  }
+  function transformLat(x, y) {
+    let ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x));
+    ret += (20.0 * Math.sin(6.0 * x * PI) + 20.0 * Math.sin(2.0 * x * PI)) * 2.0 / 3.0;
+    ret += (20.0 * Math.sin(y * PI) + 40.0 * Math.sin(y / 3.0 * PI)) * 2.0 / 3.0;
+    ret += (160.0 * Math.sin(y / 12.0 * PI) + 320 * Math.sin(y * PI / 30.0)) * 2.0 / 3.0;
+    return ret;
+  }
+  function transformLon(x, y) {
+    let ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x));
+    ret += (20.0 * Math.sin(6.0 * x * PI) + 20.0 * Math.sin(2.0 * x * PI)) * 2.0 / 3.0;
+    ret += (20.0 * Math.sin(x * PI) + 40.0 * Math.sin(x / 3.0 * PI)) * 2.0 / 3.0;
+    ret += (150.0 * Math.sin(x / 12.0 * PI) + 300.0 * Math.sin(x / 30.0 * PI)) * 2.0 / 3.0;
+    return ret;
+  }
+  function wgs84ToGcj02(lat, lon) {
+    if (outOfChina(lat, lon)) return [lat, lon];
+    let dLat = transformLat(lon - 105.0, lat - 35.0);
+    let dLon = transformLon(lon - 105.0, lat - 35.0);
+    const radLat = lat / 180.0 * PI;
+    let magic = Math.sin(radLat);
+    magic = 1 - EE * magic * magic;
+    const sqrtMagic = Math.sqrt(magic);
+    dLat = (dLat * 180.0) / ((AXIS * (1 - EE)) / (magic * sqrtMagic) * PI);
+    dLon = (dLon * 180.0) / (AXIS / sqrtMagic * Math.cos(radLat) * PI);
+    return [lat + dLat, lon + dLon];
+  }
+  function gcj02ToBd09(lat, lon) {
+    const z = Math.sqrt(lon * lon + lat * lat) + 0.00002 * Math.sin(lat * X_PI);
+    const theta = Math.atan2(lat, lon) + 0.000003 * Math.cos(lon * X_PI);
+    return [z * Math.sin(theta) + 0.006, z * Math.cos(theta) + 0.0065];
+  }
+  function wgs84ToBd09(lat, lon) {
+    const gcj = wgs84ToGcj02(lat, lon);
+    return gcj02ToBd09(gcj[0], gcj[1]);
+  }
+
+  // 百度 BD-09LL <-> BD-09MC 精确投影多项式
+  const LLBAND = [75, 60, 45, 30, 15, 0];
+  const LL2MC = [
+    [-0.0015702102444, 111320.7020616939, 1704480524535203, -10338987376042340, 26112667856603880, -35149669176653700, 26595700718403920, -10725012454188240, 1800819912950474, 82.5],
+    [0.0008277824516172526, 111320.7020463578, 647795574.6671607, -4082003173.641316, 10774905663.51142, -15171875531.51559, 12053065338.62167, -5124939663.577472, 913311935.9512032, 67.5],
+    [0.00337398766765, 111320.7020202162, 4481351.045890365, -23393751.19931662, 79682215.47186455, -115964993.2797253, 97236711.15602145, -43661946.33752821, 8477230.501135234, 52.5],
+    [0.00220636496208, 111320.7020209128, 51751.86112841131, 3796837.749470245, 992013.7397791013, -1221952.21711287, 1340652.697009075, -620943.6990984312, 144416.9293806241, 37.5],
+    [-0.0003441963504368392, 111320.7020576856, 278.2353980772752, 2485758.690035394, 6070.750963243378, 54821.18345352118, 9540.606633304236, -2710.55326746645, 1405.483844121726, 22.5],
+    [-0.0003218135878613132, 111320.7020701615, 0.00369383431289, 823725.6402795718, 0.46104986909093, 2351.343141331292, 1.58060784298199, 8.77738589078284, 0.37238884252424, 7.45]
+  ];
+  const MCBAND = [12890594.86, 8362377.87, 5591021, 3481989.83, 1678043.12, 0];
+  const MC2LL = [
+    [1.410526172116255e-8, 0.00000898305509648872, -1.9939833816331, 200.9824383106796, -187.2403703815547, 91.6087516669843, -23.38765649603339, 2.57121317296198, -0.03801003308653, 17337981.2],
+    [-7.435856389565537e-9, 0.000008983055097726239, -0.78625201886289, 96.32687599759846, -1.85204757529826, -59.36935905485877, 47.40033549296737, -16.50741931063887, 2.28786674699375, 10260144.86],
+    [-3.030883460898826e-8, 0.00000898305509983578, 0.30071316287616, 59.74293618442277, 7.357984074871, -25.38371002664745, 13.45380521110908, -3.29883767235584, 0.32710905363475, 6856817.37],
+    [-1.981981304930552e-8, 0.000008983055099779535, 0.03278182852591, 40.31678527705744, 0.65659298677277, -4.44255534477492, 0.85341911805263, 0.12923347998204, -0.04625736007561, 4482777.06],
+    [3.09191371068437e-9, 0.000008983055096812155, 0.00006995724062, 23.10934304144901, -0.00023663490511, -0.6321817810242, -0.00663494467273, 0.03430082397953, -0.00466043876332, 2555164.4],
+    [2.890871144776878e-9, 0.000008983055095805407, -3.068298e-8, 7.47137025468032, -0.00000353937994, -0.02145144861037, -0.00001234426596, 0.00010322952773, -0.00000323890364, 826088.5]
+  ];
+
+  function bd09ToMc(lat, lng) {
+    const absLat = Math.min(74, Math.abs(lat));
+    let c = LL2MC[5];
+    for (let i = 0; i < LLBAND.length; i++) {
+      if (absLat >= LLBAND[i]) { c = LL2MC[i]; break; }
+    }
+    const x = (c[0] + c[1] * Math.abs(lng)) * (lng < 0 ? -1 : 1);
+    const cC = absLat / c[9];
+    const y = (c[2] + c[3] * cC + c[4] * cC * cC + c[5] * Math.pow(cC, 3) +
+      c[6] * Math.pow(cC, 4) + c[7] * Math.pow(cC, 5) + c[8] * Math.pow(cC, 6)) * (lat < 0 ? -1 : 1);
+    return [x, y];
+  }
+
+  function mcToBd09(mx, my) {
+    const absY = Math.abs(my);
+    let c = MC2LL[5];
+    for (let i = 0; i < MCBAND.length; i++) {
+      if (absY >= MCBAND[i]) { c = MC2LL[i]; break; }
+    }
+    const lng = (c[0] + c[1] * Math.abs(mx)) * (mx < 0 ? -1 : 1);
+    const cC = absY / c[9];
+    const lat = (c[2] + c[3] * cC + c[4] * cC * cC + c[5] * Math.pow(cC, 3) +
+      c[6] * Math.pow(cC, 4) + c[7] * Math.pow(cC, 5) + c[8] * Math.pow(cC, 6)) * (my < 0 ? -1 : 1);
+    return [lat, lng];
+  }
+
+  // ==================== 地图源定义 ====================
+  const PROVIDERS = {
+    amap_vec: {
+      name: '高德标准地图',
+      type: 'amap',
+      minZoom: 3, maxZoom: 18,
+      tileUrl: (x, y, z) => `https://webrd0${(Math.abs(x + y) % 4) + 1}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x=${x}&y=${y}&z=${z}`,
+      labelUrl: null
+    },
+    amap_sat: {
+      name: '高德卫星地图',
+      type: 'amap',
+      minZoom: 3, maxZoom: 18,
+      tileUrl: (x, y, z) => `https://webst0${(Math.abs(x + y) % 4) + 1}.is.autonavi.com/appmaptile?style=6&x=${x}&y=${y}&z=${z}`,
+      labelUrl: (x, y, z) => `https://webst0${(Math.abs(x + y) % 4) + 1}.is.autonavi.com/appmaptile?style=8&x=${x}&y=${y}&z=${z}`
+    },
+    baidu_vec: {
+      name: '百度标准地图',
+      type: 'baidu',
+      minZoom: 4, maxZoom: 18,
+      tileUrl: (x, y, z) => {
+        const bx = x < 0 ? 'M' + (-x) : x;
+        const by = y < 0 ? 'M' + (-y) : y;
+        return `https://maponline${Math.abs(x + y) % 4}.bdimg.com/tile/?qt=vtile&x=${bx}&y=${by}&z=${z}&styles=pl&scaler=2&udt=20240601`;
+      },
+      labelUrl: null
+    },
+    baidu_sat: {
+      name: '百度卫星地图',
+      type: 'baidu',
+      minZoom: 4, maxZoom: 18,
+      tileUrl: (x, y, z) => {
+        const bx = x < 0 ? 'M' + (-x) : x;
+        const by = y < 0 ? 'M' + (-y) : y;
+        return `https://maponline${Math.abs(x + y) % 4}.bdimg.com/starpic/?qt=satepc&u=x=${bx};y=${by};z=${z};v=009;type=sate&fm=46`;
+      },
+      labelUrl: (x, y, z) => {
+        const bx = x < 0 ? 'M' + (-x) : x;
+        const by = y < 0 ? 'M' + (-y) : y;
+        return `https://maponline${Math.abs(x + y) % 4}.bdimg.com/tile/?qt=vtile&x=${bx}&y=${by}&z=${z}&styles=sl&scaler=2&udt=20240601`;
+      }
+    }
+  };
+
+  // ==================== 地图核心状态 ====================
+  const state = {
+    provider: 'amap_vec',
+    centerLat: 39.9042, // WGS-84
+    centerLon: 116.4074,
+    zoom: 14,
+    devices: [],
+    selectedId: null,
+    hasAutoFitted: false
+  };
+
+  const mapEl = document.getElementById('map');
+  const tileLayer = document.getElementById('tile-layer');
+  const labelLayer = document.getElementById('label-layer');
+  const markerLayer = document.getElementById('marker-layer');
+  const badgeEl = document.getElementById('provider-badge');
+  const tileCache = new Map();
+  const labelCache = new Map();
+
+  // 将 WGS-84 转为当前地图引擎的“世界像素坐标” (origin -> screen +X right, +Y down)
+  function wgsToWorldPx(lat, lon, zoom, providerKey) {
+    const cfg = PROVIDERS[providerKey || state.provider];
+    if (cfg.type === 'baidu') {
+      const bd = wgs84ToBd09(lat, lon);
+      const mc = bd09ToMc(bd[0], bd[1]);
+      const res = Math.pow(2, 18 - zoom);
+      return [mc[0] / res, -mc[1] / res]; // 屏幕 Y 向下，故取 -my
+    } else {
+      const gcj = wgs84ToGcj02(lat, lon);
+      const n = Math.pow(2, zoom) * 256;
+      const x = (gcj[1] + 180) / 360 * n;
+      const rad = gcj[0] * PI / 180;
+      const y = (1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / PI) / 2 * n;
+      return [x, y];
+    }
+  }
+
+  function worldPxToWgs(wx, wy, zoom, providerKey) {
+    const cfg = PROVIDERS[providerKey || state.provider];
+    if (cfg.type === 'baidu') {
+      const res = Math.pow(2, 18 - zoom);
+      const bd = mcToBd09(-wy * res, wx * res);
+      // 近似逆变换足够用于拖拽中心点更新
+      const gcjApprox = [bd[0] - 0.006, bd[1] - 0.0065];
+      return gcjApprox;
+    } else {
+      const n = Math.pow(2, zoom) * 256;
+      const lon = wx / n * 360 - 180;
+      const latRad = Math.atan(Math.sinh(PI * (1 - 2 * wy / n)));
+      const lat = latRad * 180 / PI;
+      return [lat, lon];
+    }
+  }
+
+  // 直接按“像素偏移”平移中心（避免重复近似逆变换产生漂移）
+  let centerWorld = null;
+  function syncCenterWorldFromLatLon() {
+    centerWorld = wgsToWorldPx(state.centerLat, state.centerLon, state.zoom);
+  }
+
+  function clearTiles() {
+    tileLayer.innerHTML = '';
+    labelLayer.innerHTML = '';
+    tileCache.clear();
+    labelCache.clear();
+  }
+
+  function render() {
+    const w = mapEl.clientWidth || window.innerWidth;
+    const h = mapEl.clientHeight || window.innerHeight;
+    if (!centerWorld) syncCenterWorldFromLatLon();
+
+    const cfg = PROVIDERS[state.provider];
+    const zInt = Math.max(cfg.minZoom, Math.min(cfg.maxZoom, Math.round(state.zoom)));
+    const scale = Math.pow(2, state.zoom - zInt);
+
+    // 缩放比例换算到 zInt 的世界坐标
+    const cx = centerWorld[0] / scale;
+    const cy = centerWorld[1] / scale;
+    const tileSize = 256 * scale;
+
+    const halfW = w / 2;
+    const halfH = h / 2;
+    const minTileX = Math.floor((cx - halfW / scale) / 256) - 1;
+    const maxTileX = Math.floor((cx + halfW / scale) / 256) + 1;
+    const minTileY = Math.floor((cy - halfH / scale) / 256) - 1;
+    const maxTileY = Math.floor((cy + halfH / scale) / 256) + 1;
+
+    const activeKeys = new Set();
+
+    for (let tx = minTileX; tx <= maxTileX; tx++) {
+      for (let ty = minTileY; ty <= maxTileY; ty++) {
+        let reqX = tx;
+        let reqY = ty;
+        if (cfg.type === 'baidu') {
+          // 屏幕 wy 向下，而百度 tileY 向上：wy = -my/res => ty_screen = floor(-my/(res*256))
+          // 百度真实 tileY = -1 - ty
+          reqY = -1 - ty;
+        } else {
+          const maxIndex = Math.pow(2, zInt);
+          if (ty < 0 || ty >= maxIndex) continue;
+          reqX = ((tx % maxIndex) + maxIndex) % maxIndex;
+        }
+
+        const key = `${state.provider}_${zInt}_${tx}_${ty}`;
+        activeKeys.add(key);
+
+        const screenX = Math.round(halfW + (tx * 256 - cx) * scale);
+        const screenY = Math.round(halfH + (ty * 256 - cy) * scale);
+
+        let img = tileCache.get(key);
+        if (!img) {
+          img = document.createElement('img');
+          img.className = 'tile';
+          img.src = cfg.tileUrl(reqX, reqY, zInt);
+          tileCache.set(key, img);
+          tileLayer.appendChild(img);
+        }
+        img.style.width = `${Math.ceil(tileSize) + 1}px`;
+        img.style.height = `${Math.ceil(tileSize) + 1}px`;
+        img.style.transform = `translate3d(${screenX}px, ${screenY}px, 0)`;
+
+        if (cfg.labelUrl) {
+          let limg = labelCache.get(key);
+          if (!limg) {
+            limg = document.createElement('img');
+            limg.className = 'tile';
+            limg.src = cfg.labelUrl(reqX, reqY, zInt);
+            labelCache.set(key, limg);
+            labelLayer.appendChild(limg);
+          }
+          limg.style.width = `${Math.ceil(tileSize) + 1}px`;
+          limg.style.height = `${Math.ceil(tileSize) + 1}px`;
+          limg.style.transform = `translate3d(${screenX}px, ${screenY}px, 0)`;
+        }
+      }
+    }
+
+    // 清理屏幕外旧瓦片
+    for (const [k, el] of tileCache.entries()) {
+      if (!activeKeys.has(k)) {
+        if (el.parentNode) el.parentNode.removeChild(el);
+        tileCache.delete(k);
+      }
+    }
+    for (const [k, el] of labelCache.entries()) {
+      if (!activeKeys.has(k)) {
+        if (el.parentNode) el.parentNode.removeChild(el);
+        labelCache.delete(k);
+      }
+    }
+
+    renderMarkers(w, h);
+  }
+
+  function renderMarkers(w, h) {
+    const halfW = w / 2;
+    const halfH = h / 2;
+    markerLayer.innerHTML = '';
+
+    for (const d of state.devices) {
+      if (typeof d.lat !== 'number' || typeof d.lon !== 'number' || (d.lat === 0 && d.lon === 0)) continue;
+      const wp = wgsToWorldPx(d.lat, d.lon, state.zoom);
+      const sx = halfW + (wp[0] - centerWorld[0]);
+      const sy = halfH + (wp[1] - centerWorld[1]);
+
+      if (sx < -120 || sx > w + 120 || sy < -120 || sy > h + 120) continue;
+
+      const wrap = document.createElement('div');
+      wrap.className = 'marker-wrap' + (state.selectedId === d.id ? ' selected' : '');
+      wrap.style.left = `${sx}px`;
+      wrap.style.top = `${sy}px`;
+
+      const battHtml = (typeof d.battery === 'number' && d.battery >= 0)
+        ? `<span class="batt-chip ${d.battery <= 20 ? 'low' : ''}">${Math.round(d.battery)}%</span>`
+        : '';
+
+      const speedText = d.speedKmh > 2 ? `${d.speedKmh.toFixed(0)} km/h` : '静止';
+      const initial = (d.name || '?').slice(0, 1);
+
+      wrap.innerHTML = `
+        <div class="detail-popup">
+          <div class="detail-title">${escapeHtml(d.name)}</div>
+          <div>状态：${d.online ? '在线' : '离线'} · ${speedText}</div>
+          <div>电量：${d.battery >= 0 ? Math.round(d.battery) + '%' : '未知'}</div>
+          <div class="detail-sub">更新：${escapeHtml(d.timeText || '--')}</div>
+        </div>
+        <div class="marker-label">
+          <span>${escapeHtml(d.name)}</span>
+          ${battHtml}
+        </div>
+        <div class="pin-core" style="background:${d.color || '#0A59F7'}">
+          <span class="pin-text">${escapeHtml(initial)}</span>
+        </div>
+        ${d.online ? `<div class="pulse-ring" style="background:${d.color || '#0A59F7'}"></div>` : ''}
+      `;
+
+      wrap.addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.selectedId = (state.selectedId === d.id) ? null : d.id;
+        renderMarkers(mapEl.clientWidth, mapEl.clientHeight);
+      });
+      markerLayer.appendChild(wrap);
+    }
+  }
+
+  function escapeHtml(str) {
+    return String(str).replace(/[&<>"']/g, s => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[s]));
+  }
+
+  // ==================== 触摸拖拽 & 双指缩放 ====================
+  let dragging = false;
+  let lastX = 0, lastY = 0;
+  let pinchDist = 0, pinchStartZoom = 14;
+  let lastTapTime = 0;
+
+  function setZoomAtPoint(newZoom, screenX, screenY) {
+    const cfg = PROVIDERS[state.provider];
+    const clamped = Math.max(cfg.minZoom, Math.min(cfg.maxZoom, newZoom));
+    const ratio = Math.pow(2, clamped - state.zoom);
+    const w = mapEl.clientWidth || window.innerWidth;
+    const h = mapEl.clientHeight || window.innerHeight;
+    const dx = screenX - w / 2;
+    const dy = screenY - h / 2;
+    centerWorld[0] = (centerWorld[0] + dx) * ratio - dx;
+    centerWorld[1] = (centerWorld[1] + dy) * ratio - dy;
+    state.zoom = clamped;
+    const ll = worldPxToWgs(centerWorld[0], centerWorld[1], state.zoom);
+    state.centerLat = ll[0];
+    state.centerLon = ll[1];
+    render();
+  }
+
+  mapEl.addEventListener('touchstart', (e) => {
+    if (e.touches.length === 1) {
+      const now = Date.now();
+      if (now - lastTapTime < 280) {
+        setZoomAtPoint(state.zoom + 1, e.touches[0].clientX, e.touches[0].clientY);
+        lastTapTime = 0;
+        return;
+      }
+      lastTapTime = now;
+      dragging = true;
+      lastX = e.touches[0].clientX;
+      lastY = e.touches[0].clientY;
+    } else if (e.touches.length === 2) {
+      dragging = false;
+      pinchDist = Math.hypot(
+        e.touches[0].clientX - e.touches[1].clientX,
+        e.touches[0].clientY - e.touches[1].clientY
+      );
+      pinchStartZoom = state.zoom;
+    }
+  }, { passive: false });
+
+  mapEl.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    if (e.touches.length === 1 && dragging) {
+      const dx = e.touches[0].clientX - lastX;
+      const dy = e.touches[0].clientY - lastY;
+      lastX = e.touches[0].clientX;
+      lastY = e.touches[0].clientY;
+      centerWorld[0] -= dx;
+      centerWorld[1] -= dy;
+      const ll = worldPxToWgs(centerWorld[0], centerWorld[1], state.zoom);
+      state.centerLat = ll[0];
+      state.centerLon = ll[1];
+      render();
+    } else if (e.touches.length === 2 && pinchDist > 0) {
+      const dist = Math.hypot(
+        e.touches[0].clientX - e.touches[1].clientX,
+        e.touches[0].clientY - e.touches[1].clientY
+      );
+      const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      const deltaZ = Math.log2(dist / pinchDist);
+      setZoomAtPoint(pinchStartZoom + deltaZ, midX, midY);
+    }
+  }, { passive: false });
+
+  mapEl.addEventListener('touchend', () => {
+    dragging = false;
+    pinchDist = 0;
+  });
+
+  // 鼠标支持（方便 DevEco 预览器测试）
+  mapEl.addEventListener('mousedown', (e) => {
+    dragging = true; lastX = e.clientX; lastY = e.clientY;
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    centerWorld[0] -= (e.clientX - lastX);
+    centerWorld[1] -= (e.clientY - lastY);
+    lastX = e.clientX; lastY = e.clientY;
+    const ll = worldPxToWgs(centerWorld[0], centerWorld[1], state.zoom);
+    state.centerLat = ll[0]; state.centerLon = ll[1];
+    render();
+  });
+  window.addEventListener('mouseup', () => { dragging = false; });
+  mapEl.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    setZoomAtPoint(state.zoom + (e.deltaY < 0 ? 0.6 : -0.6), e.clientX, e.clientY);
+  }, { passive: false });
+  mapEl.addEventListener('click', () => {
+    if (state.selectedId !== null) {
+      state.selectedId = null;
+      renderMarkers(mapEl.clientWidth, mapEl.clientHeight);
+    }
+  });
+
+  // ==================== 提供给鸿蒙 ArkTS 调用的接口 ====================
+  window.setMapProvider = function(providerKey) {
+    if (!PROVIDERS[providerKey]) return;
+    state.provider = providerKey;
+    badgeEl.textContent = PROVIDERS[providerKey].name;
+    clearTiles();
+    syncCenterWorldFromLatLon();
+    render();
+  };
+
+  window.updateDevices = function(jsonStr) {
+    try {
+      const list = JSON.parse(jsonStr);
+      state.devices = Array.isArray(list) ? list : [];
+      if (!state.hasAutoFitted && state.devices.some(d => d.lat !== 0 && d.lon !== 0)) {
+        state.hasAutoFitted = true;
+        window.fitAllDevices();
+      } else {
+        renderMarkers(mapEl.clientWidth || window.innerWidth, mapEl.clientHeight || window.innerHeight);
+      }
+    } catch (err) {
+      console.error('updateDevices parse error', err);
+    }
+  };
+
+  window.focusDevice = function(deviceId) {
+    const target = state.devices.find(d => d.id === deviceId);
+    if (!target || (target.lat === 0 && target.lon === 0)) return;
+    state.selectedId = deviceId;
+    state.centerLat = target.lat;
+    state.centerLon = target.lon;
+    if (state.zoom < 15) state.zoom = 16;
+    syncCenterWorldFromLatLon();
+    render();
+  };
+
+  window.fitAllDevices = function() {
+    const valid = state.devices.filter(d => typeof d.lat === 'number' && typeof d.lon === 'number' && (d.lat !== 0 || d.lon !== 0));
+    if (valid.length === 0) return;
+    if (valid.length === 1) {
+      state.centerLat = valid[0].lat;
+      state.centerLon = valid[0].lon;
+      state.zoom = 16;
+      syncCenterWorldFromLatLon();
+      render();
+      return;
+    }
+    let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
+    for (const d of valid) {
+      if (d.lat < minLat) minLat = d.lat;
+      if (d.lat > maxLat) maxLat = d.lat;
+      if (d.lon < minLon) minLon = d.lon;
+      if (d.lon > maxLon) maxLon = d.lon;
+    }
+    state.centerLat = (minLat + maxLat) / 2;
+    state.centerLon = (minLon + maxLon) / 2;
+
+    const w = (mapEl.clientWidth || window.innerWidth) * 0.68;
+    const h = (mapEl.clientHeight || window.innerHeight) * 0.52;
+    const cfg = PROVIDERS[state.provider];
+    let bestZ = cfg.maxZoom - 1;
+    for (let z = cfg.maxZoom - 1; z >= cfg.minZoom; z--) {
+      const p1 = wgsToWorldPx(maxLat, minLon, z);
+      const p2 = wgsToWorldPx(minLat, maxLon, z);
+      if (Math.abs(p2[0] - p1[0]) <= w && Math.abs(p2[1] - p1[1]) <= h) {
+        bestZ = z;
+        break;
+      }
+    }
+    state.zoom = Math.min(16, bestZ);
+    syncCenterWorldFromLatLon();
+    render();
+  };
+
+  window.zoomIn = function() {
+    setZoomAtPoint(state.zoom + 1, (mapEl.clientWidth || window.innerWidth) / 2, (mapEl.clientHeight || window.innerHeight) / 2);
+  };
+
+  window.zoomOut = function() {
+    setZoomAtPoint(state.zoom - 1, (mapEl.clientWidth || window.innerWidth) / 2, (mapEl.clientHeight || window.innerHeight) / 2);
+  };
+
+  window.addEventListener('resize', render);
+  syncCenterWorldFromLatLon();
+  render();
+})();
+</script>
+</body>
+</html>
