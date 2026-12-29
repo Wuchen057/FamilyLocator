@@ -55,11 +55,17 @@ is_running() {
 }
 
 get_lan_ip() {
-  if command -v ip >/dev/null 2>&1; then
-    ip -4 addr show wlan0 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1 | head -n 1
-  elif command -v ifconfig >/dev/null 2>&1; then
-    ifconfig wlan0 2>/dev/null | awk '/inet / {print $2}' | head -n 1
+  local ip_addr=""
+  if [ -n "$PYTHON_BIN" ]; then
+    ip_addr="$("$PYTHON_BIN" -c "import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(('223.5.5.5', 80)); print(s.getsockname()[0]); s.close()" 2>/dev/null || true)"
   fi
+  if [ -z "$ip_addr" ] && command -v ip >/dev/null 2>&1; then
+    ip_addr="$(ip -4 addr show wlan0 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1 | head -n 1)"
+  fi
+  if [ -z "$ip_addr" ] && command -v ifconfig >/dev/null 2>&1; then
+    ip_addr="$(ifconfig wlan0 2>/dev/null | awk '/inet / {print $2}' | head -n 1)"
+  fi
+  printf '%s' "$ip_addr"
 }
 
 cmd_start() {
