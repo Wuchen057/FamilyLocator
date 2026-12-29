@@ -23,3 +23,10 @@ android/app/build/
 android/local.properties
 *.keystore
 *.jks
+
+# Server / Python
+__pycache__/
+*.pyc
+server/*.db
+server/*.db-wal
+server/*.db-shm

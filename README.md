@@ -3,6 +3,7 @@
 一套同时支持 **华为鸿蒙（HarmonyOS NEXT / 鸿蒙 5/6/7）** 与 **安卓（红米 HyperOS / vivo OriginOS 等）** 的私有家庭位置共享客户端，对接自建 Traccar 服务端。
 
 ## 目录结构
+- `server/`：轻量级旧手机服务端（专为闲置安卓手机 Termux + 樱花 FRP 优化，含一键部署与看门狗保活套件，详见 [server/README.md](server/README.md)）
 - `harmonyos/`：鸿蒙原生客户端（ArkTS + ArkUI，使用 DevEco Studio 打开）
 - `android/`：安卓原生客户端（Kotlin + 前台定位服务，使用 Android Studio 打开或由 GitHub Actions 自动打包 APK）
 - `.github/workflows/build-apk.yml`：GitHub Actions 自动构建安卓 APK 工作流
