@@ -188,7 +188,11 @@ cmd_status() {
 
   if command -v termux-battery-status >/dev/null 2>&1 && [ -n "$PYTHON_BIN" ]; then
     local binfo
-    binfo="$(termux-battery-status 2>/dev/null || true)"
+    if command -v timeout >/dev/null 2>&1; then
+      binfo="$(timeout -k 1 3 termux-battery-status 2>/dev/null || true)"
+    else
+      binfo="$(termux-battery-status 2>/dev/null || true)"
+    fi
     if [ -n "$binfo" ]; then
       "$PYTHON_BIN" - "$binfo" <<'PY'
 import json, sys

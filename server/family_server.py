@@ -63,9 +63,12 @@ auth_failures = collections.defaultdict(collections.deque)
 AUTH_FAIL_WINDOW_SEC = 300
 AUTH_FAIL_MAX_ATTEMPTS = 12
 
-# 主机状态缓存（避免每次刷新管理后台都频繁调用 termux-battery-status）
+# 主机状态缓存（异步采集电池状态，绝不阻塞 HTTP 页面响应）
 host_status_lock = threading.Lock()
-host_status_cache = {"ts": 0.0, "data": None}
+battery_state_lock = threading.Lock()
+battery_state = {"available": False, "reason": "pending"}
+battery_refreshing = False
+battery_last_attempt = 0.0
 
 # ==================== 日志初始化 ====================
 logger = logging.getLogger("family_locator")
@@ -588,45 +591,134 @@ def _read_rss_mb() -> float:
     return -1.0
 
 
-def _check_frpc_running() -> tuple:
-    """检测本机是否有樱花 FRP frpc 进程运行"""
+def _run_cmd_safe(cmd: list, timeout_sec: float = 3.0) -> tuple:
+    """带进程组超时强杀的安全子进程调用，防止 shell 子进程残留导致管道永久阻塞"""
     try:
-        res = subprocess.run(
-            ["pgrep", "-af", "frpc"],
-            capture_output=True,
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=2,
+            start_new_session=(os.name != "nt"),
         )
-        if res.returncode == 0 and res.stdout.strip():
-            lines = [ln for ln in res.stdout.strip().splitlines() if "pgrep" not in ln]
-            if lines:
-                return True, lines[0][:90]
+    except FileNotFoundError:
+        return None, "not_found"
     except Exception:
-        pass
+        return None, "error"
+
+    try:
+        out, _ = proc.communicate(timeout=timeout_sec)
+        if proc.returncode == 0:
+            return out, "ok"
+        return None, "error"
+    except subprocess.TimeoutExpired:
+        try:
+            if os.name != "nt":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=1)
+        except Exception:
+            pass
+        return None, "timeout"
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return None, "error"
+
+
+def _check_frpc_running() -> tuple:
+    """检测本机是否有樱花 FRP frpc 进程运行（优先纯 Python 扫描 /proc，零阻塞）"""
+    if os.path.isdir("/proc"):
+        try:
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{entry}/cmdline", "rb") as f:
+                        raw = f.read()
+                    if not raw:
+                        continue
+                    cmdline = raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+                    if "frpc" in cmdline and "family_server" not in cmdline:
+                        # 避免在后台页面泄露 -f 后面的樱花访问密钥
+                        parts = cmdline.split()
+                        safe_cmd = parts[0] if parts else "frpc"
+                        return True, f"PID {entry} ({os.path.basename(safe_cmd)})"
+                except Exception:
+                    continue
+            return False, ""
+        except Exception:
+            pass
+
+    out, status = _run_cmd_safe(["pgrep", "-af", "frpc"], timeout_sec=2.0)
+    if status == "ok" and out and out.strip():
+        lines = [ln for ln in out.strip().splitlines() if "pgrep" not in ln]
+        if lines:
+            pid = lines[0].split()[0]
+            return True, f"PID {pid} (frpc)"
     return False, ""
 
 
-def _read_termux_battery() -> dict:
-    try:
-        res = subprocess.run(
-            ["termux-battery-status"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            data = json.loads(res.stdout)
+def _poll_termux_battery_once() -> dict:
+    out, status = _run_cmd_safe(["termux-battery-status"], timeout_sec=3.0)
+    if status == "ok" and out and out.strip():
+        try:
+            data = json.loads(out)
             return {
                 "available": True,
+                "reason": "ok",
                 "percentage": data.get("percentage", -1),
                 "status": data.get("status", "UNKNOWN"),
                 "plugged": data.get("plugged", "UNKNOWN"),
                 "temperature": data.get("temperature", None),
                 "health": data.get("health", "UNKNOWN"),
             }
-    except Exception:
-        pass
-    return {"available": False}
+        except Exception:
+            return {"available": False, "reason": "error"}
+    if status == "not_found":
+        return {"available": False, "reason": "not_installed"}
+    if status == "timeout":
+        return {"available": False, "reason": "timeout"}
+    return {"available": False, "reason": "error"}
+
+
+def trigger_battery_refresh_async(min_interval_sec: float = 25.0) -> None:
+    """在后台线程异步刷新电池信息，确保 HTTP 页面永远毫秒级返回"""
+    global battery_refreshing, battery_last_attempt
+    now = time.time()
+    with battery_state_lock:
+        if battery_refreshing or (now - battery_last_attempt < min_interval_sec):
+            return
+        battery_refreshing = True
+        battery_last_attempt = now
+
+    def _worker():
+        global battery_refreshing, battery_state
+        try:
+            res = _poll_termux_battery_once()
+            with battery_state_lock:
+                battery_state = res
+        finally:
+            with battery_state_lock:
+                battery_refreshing = False
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 def _read_tail_lines(path: str, max_lines: int = 12) -> list:
@@ -641,27 +733,21 @@ def _read_tail_lines(path: str, max_lines: int = 12) -> list:
 
 def get_host_status(force: bool = False) -> dict:
     now = time.time()
-    with host_status_lock:
-        if not force and host_status_cache["data"] is not None and now - host_status_cache["ts"] < 20:
-            cached = dict(host_status_cache["data"])
-            cached["uptime_sec"] = int(now - START_TIME)
-            return cached
+    trigger_battery_refresh_async(min_interval_sec=5.0 if force else 25.0)
+    with battery_state_lock:
+        batt_copy = dict(battery_state)
 
     db_size_kb = round(os.path.getsize(DB_PATH) / 1024.0, 1) if os.path.exists(DB_PATH) else 0.0
     frp_running, frp_cmd = _check_frpc_running()
-    data = {
+    return {
         "uptime_sec": int(now - START_TIME),
         "rss_mb": _read_rss_mb(),
         "db_size_kb": db_size_kb,
-        "battery": _read_termux_battery(),
+        "battery": batt_copy,
         "frp_running": frp_running,
         "frp_cmd": frp_cmd,
         "frp_tail": [ln.rstrip("\r\n") for ln in _read_tail_lines(FRP_LOG_FILE, 8)],
     }
-    with host_status_lock:
-        host_status_cache["ts"] = now
-        host_status_cache["data"] = data
-    return data
 
 
 # ==================== 公共 GPS 上报处理（供 5055 和 8082 单端口共用） ====================
@@ -1114,6 +1200,19 @@ class WebApiHandler(BaseHTTPRequestHandler):
 
 def _render_battery_card(batt: dict) -> str:
     if not batt.get("available"):
+        reason = batt.get("reason", "not_installed")
+        if reason == "timeout":
+            return (
+                '<div class="stat"><div class="stat-k">旧手机电池 / 温度</div>'
+                '<div class="stat-v warn-text">Termux:API 超时</div>'
+                '<div class="stat-sub">请在 MIUI 给 Termux:API 开自启动与后台弹出界面</div></div>'
+            )
+        if reason == "pending":
+            return (
+                '<div class="stat"><div class="stat-k">旧手机电池 / 温度</div>'
+                '<div class="stat-v muted">读取中...</div>'
+                '<div class="stat-sub">后台正在采集，稍后刷新显示</div></div>'
+            )
         return (
             '<div class="stat"><div class="stat-k">旧手机电池 / 温度</div>'
             '<div class="stat-v muted">未安装 Termux:API</div>'
@@ -1495,6 +1594,7 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
 def main():
     setup_logging()
     init_db()
+    trigger_battery_refresh_async(min_interval_sec=0.0)
 
     web_server = ReusableThreadingHTTPServer((BIND_HOST, WEB_PORT), WebApiHandler)
     gps_server = None

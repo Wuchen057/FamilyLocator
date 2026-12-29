@@ -176,7 +176,11 @@ check_battery_alert() {
     return 0
   fi
   local info
-  info="$(termux-battery-status 2>/dev/null || true)"
+  if command -v timeout >/dev/null 2>&1; then
+    info="$(timeout -k 1 3 termux-battery-status 2>/dev/null || true)"
+  else
+    info="$(termux-battery-status 2>/dev/null || true)"
+  fi
   if [ -z "$info" ]; then
     return 0
   fi
