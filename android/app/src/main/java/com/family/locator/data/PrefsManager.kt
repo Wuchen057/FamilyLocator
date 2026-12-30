@@ -82,6 +82,10 @@ class PrefsManager(context: Context) {
         get() = prefs.getBoolean("trackingEnabled", false)
         set(value) = prefs.edit().putBoolean("trackingEnabled", value).apply()
 
+    var autoStartTracking: Boolean
+        get() = prefs.getBoolean("autoStartTracking", true)
+        set(value) = prefs.edit().putBoolean("autoStartTracking", value).apply()
+
     fun hasValidApiConfig(): Boolean {
         return isValidHttpUrl(webUrl) && loginEmail.isNotBlank() && loginPassword.isNotEmpty()
     }

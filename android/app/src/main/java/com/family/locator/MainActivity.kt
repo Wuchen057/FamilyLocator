@@ -33,6 +33,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.family.locator.data.AppConstants
@@ -85,6 +86,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvHeroCount: TextView
     private lateinit var tvHeroCoords: TextView
     private lateinit var btnToggleTracking: Button
+    private lateinit var switchAutoStart: SwitchCompat
 
     // Tab 3 views
     private lateinit var etWebUrl: EditText
@@ -131,7 +133,13 @@ class MainActivity : AppCompatActivity() {
         val fineGranted = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
         if (fineGranted) {
-            Toast.makeText(this, "已获取定位权限，请再次点击开启守护", Toast.LENGTH_SHORT).show()
+            if (!TrackingState.isRunning && PrefsManager.isValidHttpUrl(prefs.gpsUrl)) {
+                LocationTrackingService.start(this)
+                updateTrackingUi()
+                Toast.makeText(this, "已获取定位权限，后台定位守护已自动开启", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "已获取定位权限", Toast.LENGTH_SHORT).show()
+            }
         } else {
             Toast.makeText(this, "需要定位权限才能向家人上报位置", Toast.LENGTH_LONG).show()
         }
@@ -157,6 +165,11 @@ class MainActivity : AppCompatActivity() {
             syncMembers()
         } else {
             tvSyncStatus.text = "请先在「设置」填写服务器与账号"
+        }
+
+        // 打开 App 后若已配置上报地址且启用了自动守护，即刻开启后台定位守护
+        if (prefs.autoStartTracking && !TrackingState.isRunning && PrefsManager.isValidHttpUrl(prefs.gpsUrl)) {
+            startTrackingWithPermCheck(silent = true)
         }
     }
 
@@ -216,6 +229,8 @@ class MainActivity : AppCompatActivity() {
         tvHeroCount = findViewById(R.id.tvHeroCount)
         tvHeroCoords = findViewById(R.id.tvHeroCoords)
         btnToggleTracking = findViewById(R.id.btnToggleTracking)
+        switchAutoStart = findViewById(R.id.switchAutoStart)
+        switchAutoStart.isChecked = prefs.autoStartTracking
 
         etWebUrl = findViewById(R.id.etWebUrl)
         etEmail = findViewById(R.id.etEmail)
@@ -290,6 +305,12 @@ class MainActivity : AppCompatActivity() {
                 startTrackingWithPermCheck()
             }
         }
+        switchAutoStart.setOnCheckedChangeListener { _, isChecked ->
+            prefs.autoStartTracking = isChecked
+            if (isChecked && !TrackingState.isRunning && PrefsManager.isValidHttpUrl(prefs.gpsUrl)) {
+                startTrackingWithPermCheck(silent = false)
+            }
+        }
         findViewById<Button>(R.id.btnReportOnce).setOnClickListener { reportOnceNow() }
         findViewById<Button>(R.id.btnBatteryIgnore).setOnClickListener { requestIgnoreBatteryOpt() }
         findViewById<Button>(R.id.btnOpenPermSettings).setOnClickListener { openAppPermissionSettings() }
@@ -350,6 +371,9 @@ class MainActivity : AppCompatActivity() {
                     tvSyncStatus.text = "${res.members.size} 台可见 · 刚刚同步"
                     renderMemberCards()
                     pushMembersToMap()
+                    if (prefs.autoStartTracking && !TrackingState.isRunning && PrefsManager.isValidHttpUrl(prefs.gpsUrl)) {
+                        startTrackingWithPermCheck(silent = true)
+                    }
                 } else {
                     tvSettingTip.text = "配置已保存，但连接失败：${res.message}"
                 }
@@ -781,10 +805,12 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
     }
 
-    private fun startTrackingWithPermCheck() {
+    private fun startTrackingWithPermCheck(silent: Boolean = false) {
         if (!PrefsManager.isValidHttpUrl(prefs.gpsUrl)) {
-            Toast.makeText(this, "请先在「设置」填写 5055 上报地址", Toast.LENGTH_LONG).show()
-            switchTab(2)
+            if (!silent) {
+                Toast.makeText(this, "请先在「设置」填写 5055 上报地址", Toast.LENGTH_LONG).show()
+                switchTab(2)
+            }
             return
         }
         val missing = ArrayList<String>()

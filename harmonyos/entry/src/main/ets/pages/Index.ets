@@ -25,7 +25,7 @@ import {
 const PREF_NAME: string = 'family_locator_prefs';
 const DEFAULT_DEVICE_ID: string = 'huawei01';
 const DEFAULT_INTERVAL_SEC: string = '30';
-const CURRENT_APP_VERSION: string = '2.3.0';
+const CURRENT_APP_VERSION: string = '2.3.1';
 
 @Entry
 @Component
@@ -54,6 +54,7 @@ struct Index {
 
   // 本机上报状态
   @State isRunning: boolean = false;
+  @State autoStartTracking: boolean = true;
   @State reportStatus: string = '未开启定位守护';
   @State settingTip: string = '';
   @State versionCheckTip: string = '';
@@ -74,6 +75,7 @@ struct Index {
   private hideProgressTimer: number = -1;
   private pollSessionSeq: number = 0;
   private onDemandLocating: boolean = false;
+  private isStartingTracking: boolean = false;
 
   aboutToAppear(): void {
     this.lastBatt = batteryInfo.batterySOC;
@@ -116,11 +118,17 @@ struct Index {
         savedProvider === 'baidu_vec' || savedProvider === 'baidu_sat') {
         this.mapProvider = savedProvider as MapProviderId;
       }
+      this.autoStartTracking = this.dataPref.getSync('autoStartTracking', true) as boolean;
 
       if (this.hasValidApiConfig()) {
         this.syncMembers();
       } else {
         this.syncStatus = '请先在「设置」填写服务器与账号';
+      }
+
+      // 打开 App 后若已配置上报地址且启用了自动守护，即刻开启后台定位守护
+      if (this.autoStartTracking && !this.isRunning && isValidHttpUrl(normalizeServerUrl(this.gpsUrl))) {
+        this.startTracking();
       }
     } catch (err) {
       const e = err as BusinessError;
@@ -159,6 +167,7 @@ struct Index {
       this.dataPref.putSync('deviceId', cleanId);
       this.dataPref.putSync('intervalSec', safeInt);
       this.dataPref.putSync('mapProvider', this.mapProvider);
+      this.dataPref.putSync('autoStartTracking', this.autoStartTracking);
       this.dataPref.flushSync();
     } catch (err) {
       const e = err as BusinessError;
@@ -175,6 +184,9 @@ struct Index {
       this.syncStatus = `${res.members.length} 台设备 · 刚刚同步`;
       this.settingTip = `连接成功！已发现 ${res.members.length} 台家人设备`;
       this.pushDevicesToMap();
+      if (this.autoStartTracking && !this.isRunning && isValidHttpUrl(this.gpsUrl)) {
+        this.startTracking();
+      }
     } else {
       this.settingTip = `保存成功，但拉取设备失败：${res.message}`;
     }
@@ -577,17 +589,21 @@ struct Index {
   }
 
   private async startTracking(): Promise<void> {
-    this.saveSettingsOnly();
-    if (!isValidHttpUrl(this.gpsUrl)) {
-      this.reportStatus = '请先到「设置」填写 5055 上报地址';
+    if (this.isRunning || this.isStartingTracking) {
       return;
     }
-    const granted = await this.requestLocationPermissions();
-    if (!granted) {
-      this.reportStatus = '未授予位置权限，请先允许定位';
-      return;
-    }
+    this.isStartingTracking = true;
     try {
+      this.saveSettingsOnly();
+      if (!isValidHttpUrl(this.gpsUrl)) {
+        this.reportStatus = '请先到「设置」填写 5055 上报地址';
+        return;
+      }
+      const granted = await this.requestLocationPermissions();
+      if (!granted) {
+        this.reportStatus = '未授予位置权限，请先允许定位';
+        return;
+      }
       await this.startContinuousTask();
       const sec = parseInt(this.intervalInput, 10);
       const safeSec = isNaN(sec) || sec < 10 ? 30 : sec;
@@ -606,6 +622,8 @@ struct Index {
     } catch (err) {
       const e = err as BusinessError;
       this.reportStatus = `启动定位失败: ${e.message}`;
+    } finally {
+      this.isStartingTracking = false;
     }
   }
 
@@ -1119,6 +1137,36 @@ struct Index {
               this.startTracking();
             }
           })
+
+        // 打开 App 自动开启守护开关
+        Row({ space: 12 }) {
+          Column({ space: 4 }) {
+            Text('打开 App 时自动开启守护')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#111827')
+            Text('启动后即刻上报并监听“立即定位”指令')
+              .fontSize(12)
+              .fontColor('#6B7280')
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Toggle({ type: ToggleType.Switch, isOn: this.autoStartTracking })
+            .selectedColor('#0A59F7')
+            .onChange((isOn: boolean) => {
+              this.autoStartTracking = isOn;
+              this.saveSettingsOnly();
+              if (isOn && !this.isRunning && isValidHttpUrl(normalizeServerUrl(this.gpsUrl))) {
+                this.startTracking();
+              }
+            })
+        }
+        .width('100%')
+        .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+        .backgroundColor('#FFFFFF')
+        .borderRadius(16)
+        .shadow({ radius: 12, color: '#10000000', offsetX: 0, offsetY: 3 })
 
         // 快捷操作双卡片
         Row({ space: 12 }) {
