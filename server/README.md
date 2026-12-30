@@ -155,6 +155,22 @@ fl logs -f
 | `fl logs -f` | 实时滚动查看三路日志（按 `Ctrl+C` 退出，服务继续在后台运行） |
 | `fl backup` | 立即执行一次 SQLite 在线热备份到 `~/family-locator/backups/` |
 
+**升级服务端代码（保留数据库与配置）：**
+```bash
+# 日常拉取更新
+cd ~/FamilyLocator && git pull && chmod +x server/termux/*.sh && fl restart
+
+# 若遇到历史重写对齐（或首次从旧历史切换）
+cd ~/FamilyLocator && git fetch --all && git reset --hard origin/main && chmod +x server/termux/*.sh && fl restart
+```
+
+**内置扩展 API（v2.2.0，均复用 `8082` 端口无需新增隧道）：**
+- `POST /api/commands/locate`：向单台或全部已授权家人设备下发实时定位指令（严格按账号权限隔离，自带 12 秒冷却防连点）。
+- `GET /api/device/command?id=<deviceId>&wait=25`：被守护手机后台 HTTP 长轮询指令通道，收到点名指令后毫秒级唤醒立即上报。
+- `GET /api/commands/status?batchId=<batchId>`：查询实时点名批次的回报进度与完成状态。
+- `GET /api/reports/route?deviceId=<id>`：查询设备历史轨迹点（按时间正序返回）。
+- `GET /api/health`：轻量健康检查接口（供看门狗探测）。
+
 **常见问题：**
 - **网页显示“未安装 Termux:API”**：请确认同时安装了手机 App `Termux:API` 和 Termux 包 `pkg install -y termux-api`，且两者来源一致，并在 MIUI 中给 `Termux:API` 开启了「自启动」「省电无限制」「后台弹出界面」。在 Termux 运行 `termux-battery-status` 能返回 JSON 后，等 20 秒刷新网页即可。
 - **如何退出/切换网页管理后台账号**：后台使用 HTTP Basic 认证，修改密码后直接刷新网页即可重新弹窗登录；如需强制切换账号，请使用浏览器无痕窗口，或彻底关闭浏览器重开。
