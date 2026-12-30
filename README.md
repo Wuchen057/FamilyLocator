@@ -20,12 +20,12 @@
 - **下载安卓 APK（GitHub Actions 自动打包）**：打开本仓库顶部 **Actions → Build Android APK → 最新一次构建 → Artifacts → `FamilyLocator-Android-APK`** 即可下载 `app-debug.apk`，直接发送到红米和 vivo 手机安装。
 - **构建鸿蒙客户端**：使用 DevEco Studio 打开 `harmonyos/` 目录签名编译安装。
 
-## 三端更新与「主动实时定位」使用说明（v2.2.0）
+## 三端更新与「主动实时定位 / 在线更新」使用说明（v2.3.0）
 1. **先更新小米 9 服务端**：
    ```bash
    cd ~/FamilyLocator && git fetch --all && git reset --hard origin/main && chmod +x server/termux/*.sh && fl restart
    ```
-   刷新网页管理后台顶部看到 **`v2.2.0-termux`** 即升级成功（个人配置、樱花密钥与历史数据库全部保留）。
-2. **更新安卓端（红米 / vivo）**：从 GitHub Actions 下载最新 `app-debug.apk`（v2.2.0）直接覆盖安装，重新开启一次「后台定位守护」以激活长轮询监听通道。
+   刷新网页管理后台顶部看到 **`v2.3.0-termux`** 即升级成功（个人配置、樱花密钥与历史数据库全部保留）。
+2. **更新安卓端（红米 / vivo）**：从 GitHub Actions 下载最新 APK（v2.3.0）安装；首次按 [android/README.md](android/README.md) 配置好**固定签名**后，以后每次新版只需把 `app-release.apk` 上传到小米 9 管理后台「4. 手机 App 版本发布」，家人手机在 App「设置 → 检查更新」即可自动下载并一键无损覆盖升级！
 3. **更新鸿蒙端（华为）**：在电脑拉取最新仓库后用 DevEco Studio 打开 `harmonyos/` 目录重新编译安装，并重新开启一次「后台定位守护」。
 4. **日常省电与使用**：三端更新完毕后，可将平时自动上报间隔调大到 **180~300 秒** 显著省电；需要查看某位或全部家人的此刻实时位置时，在地图页点击 **「📡 实时获取家人位置」** 或单人卡片底部的 **「📍 立即定位」**，开启了后台守护的设备会在 **3~12 秒** 内回传最新坐标与速度。

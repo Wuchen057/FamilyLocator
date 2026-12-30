@@ -341,6 +341,57 @@ class FamilyServerTestCase(unittest.TestCase):
         all_res = json.loads(body.decode("utf-8"))
         self.assertEqual([x["uniqueId"] for x in all_res["targets"]], ["huawei01"])
 
+    def test_app_update_publish_version_and_download(self):
+        cfg = fs.get_runtime_settings()
+        csrf = cfg["csrf_secret"]
+        boundary = "----FamilyLocatorTestBoundary"
+        fake_apk = b"PK\x03\x04FAKE_ANDROID_APK_CONTENT_1234567890"
+
+        parts = [
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\n{csrf}\r\n".encode("utf-8"),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"android_version_code\"\r\n\r\n4\r\n".encode("utf-8"),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"android_version_name\"\r\n\r\n2.4.0\r\n".encode("utf-8"),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"android_changelog\"\r\n\r\n测试在线更新\r\n".encode("utf-8"),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"harmony_version_name\"\r\n\r\n2.4.0\r\n".encode("utf-8"),
+            (
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"apk_file\"; filename=\"app-release.apk\"\r\n"
+                f"Content-Type: application/vnd.android.package-archive\r\n\r\n"
+            ).encode("utf-8")
+            + fake_apk
+            + b"\r\n",
+            f"--{boundary}--\r\n".encode("utf-8"),
+        ]
+        body_bytes = b"".join(parts)
+
+        code, _, _ = http_req_no_redirect(
+            f"{self.web_base}/admin/app/publish",
+            method="POST",
+            headers={
+                **self.admin_auth,
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            },
+            data=body_bytes,
+        )
+        self.assertEqual(code, 303)
+
+        # 查询版本接口
+        code, body, _ = http_req(f"{self.web_base}/api/app/version", headers=self.admin_auth)
+        self.assertEqual(code, 200)
+        info = json.loads(body.decode("utf-8"))
+        self.assertTrue(info["ok"])
+        self.assertEqual(info["android"]["versionCode"], 4)
+        self.assertEqual(info["android"]["versionName"], "2.4.0")
+        self.assertTrue(info["android"]["hasLocalApk"])
+        self.assertEqual(info["android"]["fileSize"], len(fake_apk))
+        self.assertEqual(info["harmony"]["versionName"], "2.4.0")
+
+        # 下载 APK 接口
+        code, dl_bytes, _ = http_req(
+            f"{self.web_base}/api/app/download/android.apk", headers=self.admin_auth
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(dl_bytes, fake_apk)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

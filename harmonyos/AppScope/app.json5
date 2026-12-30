@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.family.locator",
     "vendor": "family",
-    "versionCode": 1000000,
-    "versionName": "1.0.0",
+    "versionCode": 2003000,
+    "versionName": "2.3.0",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }

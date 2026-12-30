@@ -6,12 +6,23 @@ import {
   FamilyMember,
   FetchMembersResult,
   formatRelativeTime,
+  HarmonyUpdateInfo,
   LocateBatchResult,
   LocateTargetStatus,
   MEMBER_COLORS,
   TraccarDevice,
   TraccarPosition
 } from '../model/FamilyModels';
+
+interface HarmonyReleaseRaw {
+  versionName?: string;
+  changelog?: string;
+}
+
+interface AppVersionRootRaw {
+  ok?: boolean;
+  harmony?: HarmonyReleaseRaw;
+}
 
 interface LocateBatchRaw {
   ok?: boolean;
@@ -338,5 +349,30 @@ export async function pollDeviceCommand(
     return { hasCommand: false, action: '', requestId: '', requestedBy: '', error: e.message || 'poll error' };
   } finally {
     req.destroy();
+  }
+}
+
+export async function checkHarmonyUpdate(
+  webUrl: string,
+  email: string,
+  password: string
+): Promise<HarmonyUpdateInfo> {
+  const base = normalizeServerUrl(webUrl);
+  if (!isValidHttpUrl(base) || email.trim().length === 0 || password.length === 0) {
+    return { ok: false, latestVersion: '', changelog: '', message: '请先填写并保存服务器与账号' };
+  }
+  try {
+    const raw = await traccarGetJson(`${base}/api/app/version`, email.trim(), password);
+    const root: AppVersionRootRaw = JSON.parse(raw) as AppVersionRootRaw;
+    const hm = root.harmony;
+    return {
+      ok: true,
+      latestVersion: hm && hm.versionName ? hm.versionName.trim() : '',
+      changelog: hm && hm.changelog ? hm.changelog.trim() : '',
+      message: ''
+    };
+  } catch (err) {
+    const e = err as BusinessError;
+    return { ok: false, latestVersion: '', changelog: '', message: e.message || '检查更新失败' };
   }
 }

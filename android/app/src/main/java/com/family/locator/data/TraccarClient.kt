@@ -4,11 +4,14 @@ import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
@@ -44,6 +47,18 @@ data class DeviceCommandResult(
     val requestId: String = "",
     val requestedBy: String = "",
     val error: String = ""
+)
+
+data class AppUpdateInfo(
+    val ok: Boolean,
+    val versionCode: Int = 0,
+    val versionName: String = "",
+    val changelog: String = "",
+    val downloadUrl: String = "",
+    val needsAuth: Boolean = false,
+    val fileSize: Long = 0L,
+    val sha256: String = "",
+    val message: String = ""
 )
 
 object TraccarClient {
@@ -375,6 +390,153 @@ object TraccarClient {
             }
         } catch (e: Exception) {
             DeviceCommandResult(hasCommand = false, error = e.message ?: "poll error")
+        }
+    }
+
+    /**
+     * 检查小米 9 服务端发布的最新安卓 App 版本信息
+     */
+    fun checkAndroidUpdate(
+        webUrl: String,
+        email: String,
+        password: String
+    ): AppUpdateInfo {
+        val base = PrefsManager.normalizeUrl(webUrl)
+        if (!PrefsManager.isValidHttpUrl(base) || email.isBlank() || password.isEmpty()) {
+            return AppUpdateInfo(ok = false, message = "请先填写并保存服务器与账号")
+        }
+        return try {
+            val auth = buildBasicAuth(email, password)
+            val (code, body) = httpGet("$base/api/app/version", auth)
+            if (code == 404) {
+                return AppUpdateInfo(ok = false, message = "服务端尚未升级到 v2.3.0，请先更新小米9服务端")
+            }
+            if (code == 401) {
+                return AppUpdateInfo(ok = false, message = "账号或密码错误（401）")
+            }
+            if (code != 200) {
+                return AppUpdateInfo(ok = false, message = "检查更新失败 HTTP $code")
+            }
+            val root = JSONObject(body)
+            val androidObj = root.optJSONObject("android")
+                ?: return AppUpdateInfo(ok = false, message = "服务端尚未配置安卓版本信息")
+            val vcode = androidObj.optInt("versionCode", 0)
+            val vname = androidObj.optString("versionName", "")
+            val changelog = androidObj.optString("changelog", "")
+            val hasLocal = androidObj.optBoolean("hasLocalApk", false)
+            val dlPath = androidObj.optString("downloadPath", "")
+            val extUrl = androidObj.optString("downloadUrl", "").trim()
+            val fileSize = androidObj.optLong("fileSize", 0L)
+            val sha256 = androidObj.optString("sha256", "")
+
+            val finalUrl: String
+            val needsAuth: Boolean
+            if (hasLocal && dlPath.isNotBlank()) {
+                finalUrl = "$base$dlPath"
+                needsAuth = true
+            } else if (extUrl.isNotBlank()) {
+                finalUrl = extUrl
+                needsAuth = false
+            } else {
+                finalUrl = ""
+                needsAuth = false
+            }
+
+            AppUpdateInfo(
+                ok = true,
+                versionCode = vcode,
+                versionName = vname,
+                changelog = changelog,
+                downloadUrl = finalUrl,
+                needsAuth = needsAuth,
+                fileSize = fileSize,
+                sha256 = sha256
+            )
+        } catch (e: Exception) {
+            AppUpdateInfo(ok = false, message = e.message ?: "网络连接失败")
+        }
+    }
+
+    /**
+     * 流式下载 APK 文件并校验可选 SHA-256，实时回调下载进度
+     */
+    fun downloadApkWithProgress(
+        downloadUrl: String,
+        email: String,
+        password: String,
+        needsAuth: Boolean,
+        destFile: File,
+        expectedSha256: String = "",
+        onProgress: (downloaded: Long, total: Long) -> Unit
+    ): Pair<Boolean, String> {
+        val tmpFile = File(destFile.parentFile, destFile.name + ".tmp")
+        var conn: HttpURLConnection? = null
+        return try {
+            destFile.parentFile?.mkdirs()
+            if (tmpFile.exists()) tmpFile.delete()
+
+            conn = (URL(downloadUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 15000
+                readTimeout = 30000
+                instanceFollowRedirects = true
+                if (needsAuth && email.isNotBlank() && password.isNotEmpty()) {
+                    setRequestProperty("Authorization", buildBasicAuth(email, password))
+                }
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                return false to "下载失败 HTTP $code"
+            }
+
+            val total = conn.contentLengthLong
+            val digest = MessageDigest.getInstance("SHA-256")
+            var downloaded = 0L
+            var lastEmitMs = 0L
+
+            conn.inputStream.use { input ->
+                FileOutputStream(tmpFile).use { output ->
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        output.write(buf, 0, read)
+                        digest.update(buf, 0, read)
+                        downloaded += read
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmitMs >= 150L || (total > 0 && downloaded >= total)) {
+                            lastEmitMs = now
+                            onProgress(downloaded, total)
+                        }
+                    }
+                    output.flush()
+                }
+            }
+
+            if (downloaded < 1024) {
+                tmpFile.delete()
+                return false to "下载的文件异常过小"
+            }
+
+            if (expectedSha256.isNotBlank()) {
+                val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
+                if (!actualHex.equals(expectedSha256.trim(), ignoreCase = true)) {
+                    tmpFile.delete()
+                    return false to "安装包 SHA-256 校验失败，请重试"
+                }
+            }
+
+            if (destFile.exists()) destFile.delete()
+            if (!tmpFile.renameTo(destFile)) {
+                tmpFile.copyTo(destFile, overwrite = true)
+                tmpFile.delete()
+            }
+            true to "下载完成"
+        } catch (e: Exception) {
+            runCatching { tmpFile.delete() }
+            false to (e.message ?: "下载异常")
+        } finally {
+            conn?.disconnect()
         }
     }
 

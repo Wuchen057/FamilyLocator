@@ -11,13 +11,41 @@ android {
         applicationId = "com.family.locator"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.2.0"
+        versionCode = 3
+        versionName = "2.3.0"
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    signingConfigs {
+        val storeFilePath = System.getenv("SIGNING_STORE_FILE")
+        val storePwd = System.getenv("SIGNING_STORE_PASSWORD")
+        val keyAliasName = System.getenv("SIGNING_KEY_ALIAS")
+        val keyPwd = System.getenv("SIGNING_KEY_PASSWORD")
+        if (!storeFilePath.isNullOrBlank() &&
+            !storePwd.isNullOrBlank() &&
+            !keyAliasName.isNullOrBlank() &&
+            !keyPwd.isNullOrBlank() &&
+            file(storeFilePath).exists()
+        ) {
+            create("release") {
+                storeFile = file(storeFilePath)
+                storePassword = storePwd
+                keyAlias = keyAliasName
+                keyPassword = keyPwd
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            val releaseSigning = signingConfigs.findByName("release")
+            if (releaseSigning != null) {
+                signingConfig = releaseSigning
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

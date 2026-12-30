@@ -34,7 +34,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-APP_VERSION = "2.2.0-termux"
+APP_VERSION = "2.3.0-termux"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "family_locator.db"))
 WEB_PORT = int(os.environ.get("WEB_PORT", "8082"))
@@ -43,6 +43,7 @@ BIND_HOST = os.environ.get("BIND_HOST", "0.0.0.0")
 LOG_FILE = os.environ.get("LOG_FILE", "")
 FRP_LOG_FILE = os.environ.get("FRP_LOG_FILE", "")
 MAX_BODY_BYTES = 64 * 1024  # 64KB 防恶意大包撑爆内存
+MAX_APK_UPLOAD_BYTES = 40 * 1024 * 1024  # 40MB APK 上传上限
 
 DEFAULT_ONLINE_TIMEOUT_SEC = int(os.environ.get("ONLINE_TIMEOUT_SEC", "600"))
 DEFAULT_MAX_POSITIONS_PER_DEV = int(os.environ.get("MAX_POSITIONS_PER_DEVICE", "2000"))
@@ -765,6 +766,115 @@ def get_route_positions(device_id: int, from_iso: str, to_iso: str, limit: int =
             conn.close()
 
 
+def get_updates_dir() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "updates")
+
+
+def get_local_apk_path() -> str:
+    return os.path.join(get_updates_dir(), "family-locator-android.apk")
+
+
+def get_app_release_info() -> dict:
+    apk_path = get_local_apk_path()
+    has_local = os.path.isfile(apk_path) and os.path.getsize(apk_path) > 0
+    file_size = os.path.getsize(apk_path) if has_local else 0
+    with db_lock:
+        conn = get_conn()
+        try:
+            vcode_s = _get_setting_unlocked(conn, "android_version_code", "0")
+            vname = _get_setting_unlocked(conn, "android_version_name", "")
+            changelog = _get_setting_unlocked(conn, "android_changelog", "")
+            dl_url = _get_setting_unlocked(conn, "android_download_url", "").strip()
+            sha256_s = _get_setting_unlocked(conn, "android_apk_sha256", "")
+            updated_at = _get_setting_unlocked(conn, "android_updated_at", "")
+            hm_vname = _get_setting_unlocked(conn, "harmony_version_name", "")
+            hm_log = _get_setting_unlocked(conn, "harmony_changelog", "")
+        finally:
+            conn.close()
+    vcode = int(vcode_s) if vcode_s.isdigit() else 0
+    return {
+        "ok": True,
+        "android": {
+            "versionCode": vcode,
+            "versionName": vname,
+            "changelog": changelog,
+            "downloadPath": "/api/app/download/android.apk" if has_local else "",
+            "downloadUrl": dl_url,
+            "hasLocalApk": has_local,
+            "fileSize": file_size,
+            "sha256": sha256_s if has_local else "",
+            "updatedAt": updated_at,
+        },
+        "harmony": {
+            "versionName": hm_vname,
+            "changelog": hm_log,
+        },
+    }
+
+
+def parse_multipart_form_data(content_type: str, raw_body: bytes) -> tuple:
+    """零依赖解析 multipart/form-data（兼容 Python 3.8~3.14+，不依赖已移除的 cgi 模块）"""
+    boundary = ""
+    for part in content_type.split(";"):
+        part = part.strip()
+        if part.lower().startswith("boundary="):
+            boundary = part.split("=", 1)[1].strip().strip('"')
+            break
+    if not boundary:
+        return {}, {}
+
+    delim = ("--" + boundary).encode("latin-1")
+    fields = {}
+    files = {}
+    chunks = raw_body.split(delim)
+    for chunk in chunks[1:]:
+        if chunk.startswith(b"--"):
+            break
+        if chunk.startswith(b"\r\n"):
+            chunk = chunk[2:]
+        elif chunk.startswith(b"\n"):
+            chunk = chunk[1:]
+        if chunk.endswith(b"\r\n"):
+            chunk = chunk[:-2]
+        elif chunk.endswith(b"\n"):
+            chunk = chunk[:-1]
+
+        sep_idx = chunk.find(b"\r\n\r\n")
+        sep_len = 4
+        if sep_idx < 0:
+            sep_idx = chunk.find(b"\n\n")
+            sep_len = 2
+        if sep_idx < 0:
+            continue
+
+        header_bytes = chunk[:sep_idx]
+        payload = chunk[sep_idx + sep_len :]
+        disp_line = ""
+        for hline in header_bytes.decode("utf-8", errors="ignore").splitlines():
+            if hline.lower().startswith("content-disposition:"):
+                disp_line = hline
+                break
+        if not disp_line:
+            continue
+
+        name = ""
+        filename = None
+        for token in disp_line.split(";"):
+            token = token.strip()
+            if token.startswith("name="):
+                name = token.split("=", 1)[1].strip().strip('"')
+            elif token.startswith("filename="):
+                filename = token.split("=", 1)[1].strip().strip('"')
+        if not name:
+            continue
+
+        if filename is not None:
+            files[name] = (filename, payload)
+        else:
+            fields[name] = payload.decode("utf-8", errors="ignore")
+    return fields, files
+
+
 def create_db_backup_bytes() -> bytes:
     """使用 SQLite 在线备份 API 生成一致的快照文件"""
     fd, tmp_path = tempfile.mkstemp(prefix="family_backup_", suffix=".db")
@@ -1284,6 +1394,38 @@ class WebApiHandler(BaseHTTPRequestHandler):
             self._send_json(200, get_route_positions(dev_id, from_iso, to_iso, limit=limit))
             return
 
+        # 5b. 手机 App 检查最新版本 API（所有已登录家人账号均可调用）
+        if path == "/api/app/version":
+            user = self._require_auth()
+            if not user:
+                return
+            self._send_json(200, get_app_release_info())
+            return
+
+        # 5c. 手机 App 下载托管在旧手机上的安卓 APK（流式分块发送，极低内存占用）
+        if path == "/api/app/download/android.apk":
+            user = self._require_auth()
+            if not user:
+                return
+            apk_path = get_local_apk_path()
+            if not os.path.isfile(apk_path):
+                self._send_json(404, {"error": "尚未在服务端上传安卓 APK 安装包"})
+                return
+            size = os.path.getsize(apk_path)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.android.package-archive")
+            self.send_header("Content-Disposition", 'attachment; filename="FamilyLocator-android.apk"')
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            with open(apk_path, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            return
+
         # 6. 管理员数据库在线备份下载
         if path == "/admin/backup.db":
             user = self._require_auth(admin_only=True)
@@ -1387,6 +1529,87 @@ class WebApiHandler(BaseHTTPRequestHandler):
         # 2. 管理后台写操作（需管理员权限 + CSRF 校验）
         user = self._require_auth(admin_only=True)
         if not user:
+            return
+
+        # 2a. 管理后台发布/上传新版 App APK（支持 multipart/form-data 大文件上传）
+        if path == "/admin/app/publish":
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length <= 0 or length > MAX_APK_UPLOAD_BYTES:
+                self.send_response(413)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"APK file too large (max 40MB)")
+                return
+            ctype = self.headers.get("Content-Type", "")
+            raw_body = self.rfile.read(length)
+            if "multipart/form-data" in ctype.lower():
+                fields, files = parse_multipart_form_data(ctype, raw_body)
+            else:
+                parsed_form = urllib.parse.parse_qs(raw_body.decode("utf-8", errors="ignore"))
+                fields = {k: v[0] for k, v in parsed_form.items() if v}
+                files = {}
+
+            cfg = get_runtime_settings()
+            csrf_token = fields.get("csrf_token", "").strip()
+            if not csrf_token or not hmac.compare_digest(csrf_token, cfg["csrf_secret"]):
+                self.send_response(403)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"Invalid CSRF token")
+                return
+
+            vcode_s = fields.get("android_version_code", "").strip()
+            vname = fields.get("android_version_name", "").strip()
+            changelog = fields.get("android_changelog", "").strip()
+            dl_url = fields.get("android_download_url", "").strip()
+            hm_vname = fields.get("harmony_version_name", "").strip()
+            hm_log = fields.get("harmony_changelog", "").strip()
+
+            uploaded_sha256 = None
+            uploaded_size = 0
+            apk_entry = files.get("apk_file")
+            if apk_entry and apk_entry[1]:
+                apk_filename, apk_bytes = apk_entry
+                if len(apk_bytes) < 4 or apk_bytes[:4] != b"PK\x03\x04":
+                    self._redirect_admin(flash="上传失败：文件不是有效的 APK（ZIP 格式校验未通过）")
+                    return
+                updates_dir = get_updates_dir()
+                os.makedirs(updates_dir, exist_ok=True)
+                target_apk = get_local_apk_path()
+                tmp_apk = target_apk + ".tmp"
+                with open(tmp_apk, "wb") as f:
+                    f.write(apk_bytes)
+                os.replace(tmp_apk, target_apk)
+                uploaded_sha256 = hashlib.sha256(apk_bytes).hexdigest()
+                uploaded_size = len(apk_bytes)
+                add_event(
+                    "CMD",
+                    f"管理员上传新版安卓 APK（{apk_filename or 'android.apk'}，{uploaded_size / (1024 * 1024):.2f} MB）",
+                )
+
+            with db_lock:
+                conn = get_conn()
+                try:
+                    if vcode_s.isdigit():
+                        _set_setting_unlocked(conn, "android_version_code", vcode_s)
+                    if vname:
+                        _set_setting_unlocked(conn, "android_version_name", vname)
+                    _set_setting_unlocked(conn, "android_changelog", changelog)
+                    _set_setting_unlocked(conn, "android_download_url", dl_url)
+                    _set_setting_unlocked(conn, "harmony_version_name", hm_vname)
+                    _set_setting_unlocked(conn, "harmony_changelog", hm_log)
+                    if uploaded_sha256 is not None:
+                        _set_setting_unlocked(conn, "android_apk_sha256", uploaded_sha256)
+                        _set_setting_unlocked(conn, "android_apk_size", str(uploaded_size))
+                        _set_setting_unlocked(conn, "android_updated_at", utc_now_iso())
+                    conn.commit()
+                finally:
+                    conn.close()
+
+            flash_msg = "新版 App 信息已发布"
+            if uploaded_sha256 is not None:
+                flash_msg = f"新版安卓 APK（v{vname or vcode_s}，{uploaded_size / (1024 * 1024):.2f} MB）已上传并发布！"
+            self._redirect_admin(flash=flash_msg)
             return
 
         length = int(self.headers.get("Content-Length", "0") or "0")
@@ -1560,6 +1783,7 @@ def _render_battery_card(batt: dict) -> str:
 def render_admin_html(host_header: str, flash: str = "") -> str:
     cfg = get_runtime_settings()
     host_info = get_host_status()
+    app_rel = get_app_release_info()
     weak_pwd = has_default_weak_admin_password()
 
     with db_lock:
@@ -1873,7 +2097,35 @@ def render_admin_html(host_header: str, flash: str = "") -> str:
   </div>
 
   <div class="card">
-    <h2>4. 最近上报与安全日志</h2>
+    <h2>4. 手机 App 版本发布（应用内一键更新）</h2>
+    <p class="sub">从 GitHub Actions 下载新版 <code>app-release.apk</code>（或 <code>app-debug.apk</code>）后上传到这里，红米 / vivo 手机在 App「设置 → 检查并更新 App」即可自动下载安装，无需科学上网。</p>
+    <div class="url-box" style="margin-bottom:12px">
+      • 当前已发布安卓版：<b>{html.escape(('v' + app_rel['android']['versionName'] + ' (Build ' + str(app_rel['android']['versionCode']) + ')') if app_rel['android']['versionCode'] > 0 else '尚未发布')}</b><br/>
+      • 服务器本地 APK：{'<span class="on">已托管</span> ' + f"{app_rel['android']['fileSize'] / (1024 * 1024):.2f} MB · 更新于 {html.escape(format_local_time(app_rel['android']['updatedAt']))}" if app_rel['android']['hasLocalApk'] else '<span class="off">未上传</span>'}
+    </div>
+    <form method="post" action="/admin/app/publish" enctype="multipart/form-data">
+      <input type="hidden" name="csrf_token" value="{csrf}" />
+      <div>
+        <input type="number" name="android_version_code" min="1" value="{app_rel['android']['versionCode'] or 3}" placeholder="安卓版本号(数字如 3)" style="width:140px" required />
+        <input type="text" name="android_version_name" value="{html.escape(app_rel['android']['versionName'] or '2.3.0')}" placeholder="安卓版本名(如 2.3.0)" style="width:150px" required />
+        <input type="file" name="apk_file" accept=".apk,application/vnd.android.package-archive" style="font-size:12px;margin:4px 0" />
+      </div>
+      <div>
+        <input type="text" name="android_changelog" value="{html.escape(app_rel['android']['changelog'])}" placeholder="更新说明（如：新增主动实时定位与在线更新）" style="width:100%;max-width:560px" />
+      </div>
+      <div>
+        <input type="text" name="android_download_url" value="{html.escape(app_rel['android']['downloadUrl'])}" placeholder="可选：外部 APK 直链（留空则优先使用上方上传的本地 APK）" style="width:100%;max-width:560px" />
+      </div>
+      <div style="margin-top:4px">
+        <input type="text" name="harmony_version_name" value="{html.escape(app_rel['harmony']['versionName'] or '2.3.0')}" placeholder="鸿蒙最新版本号(如 2.3.0)" style="width:170px" />
+        <input type="text" name="harmony_changelog" value="{html.escape(app_rel['harmony']['changelog'])}" placeholder="鸿蒙更新提示（可选）" style="width:100%;max-width:380px" />
+      </div>
+      <button type="submit" style="margin-top:6px">上传 APK 并发布新版本</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>5. 最近上报与安全日志</h2>
     <ul class="ev-list">{event_rows}</ul>
   </div>
 </div>

@@ -26,19 +26,24 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.family.locator.data.AppConstants
+import com.family.locator.data.AppUpdateInfo
 import com.family.locator.data.FamilyMember
 import com.family.locator.data.PrefsManager
 import com.family.locator.data.TraccarClient
 import com.family.locator.service.LocationTrackingService
 import com.family.locator.service.TrackingState
 import org.json.JSONObject
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -89,6 +94,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etDeviceId: EditText
     private lateinit var etInterval: EditText
     private lateinit var tvSettingTip: TextView
+    private lateinit var tvCurrentAppVersion: TextView
+    private lateinit var btnCheckUpdate: Button
+    private lateinit var progressUpdateApk: ProgressBar
+    private lateinit var tvUpdateStatus: TextView
 
     // Nav labels
     private lateinit var navMapLabel: TextView
@@ -104,6 +113,8 @@ class MainActivity : AppCompatActivity() {
     private val locatingDeviceIds = HashSet<Int>()
     private var locatePollRunnable: Runnable? = null
     private var hideProgressRunnable: Runnable? = null
+    private var isUpdatingApk = false
+    private var pendingInstallApk: File? = null
 
     private val autoSyncRunnable = object : Runnable {
         override fun run() {
@@ -154,6 +165,11 @@ class MainActivity : AppCompatActivity() {
         updateTrackingUi()
         mainHandler.removeCallbacks(autoSyncRunnable)
         mainHandler.post(autoSyncRunnable)
+        val pending = pendingInstallApk
+        if (pending != null && pending.exists() && canInstallApks()) {
+            pendingInstallApk = null
+            launchApkInstaller(pending)
+        }
     }
 
     override fun onPause() {
@@ -208,6 +224,11 @@ class MainActivity : AppCompatActivity() {
         etDeviceId = findViewById(R.id.etDeviceId)
         etInterval = findViewById(R.id.etInterval)
         tvSettingTip = findViewById(R.id.tvSettingTip)
+        tvCurrentAppVersion = findViewById(R.id.tvCurrentAppVersion)
+        btnCheckUpdate = findViewById(R.id.btnCheckUpdate)
+        progressUpdateApk = findViewById(R.id.progressUpdateApk)
+        tvUpdateStatus = findViewById(R.id.tvUpdateStatus)
+        tvCurrentAppVersion.text = "当前版本：v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})"
 
         navMapLabel = findViewById(R.id.navMapLabel)
         navReportLabel = findViewById(R.id.navReportLabel)
@@ -273,6 +294,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnBatteryIgnore).setOnClickListener { requestIgnoreBatteryOpt() }
         findViewById<Button>(R.id.btnOpenPermSettings).setOnClickListener { openAppPermissionSettings() }
         findViewById<Button>(R.id.btnSaveSettings).setOnClickListener { saveAndTestSettings() }
+        btnCheckUpdate.setOnClickListener { checkAppUpdate() }
     }
 
     private fun switchTab(index: Int) {
@@ -853,6 +875,170 @@ class MainActivity : AppCompatActivity() {
             data = Uri.parse("package:$packageName")
         }
         startActivity(intent)
+    }
+
+    private fun canInstallApks(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            packageManager.canRequestPackageInstalls()
+        } else {
+            true
+        }
+    }
+
+    private fun checkAppUpdate() {
+        if (isUpdatingApk) {
+            Toast.makeText(this, "正在下载安装包，请稍候...", Toast.LENGTH_SHORT).show()
+            return
+        }
+        saveFormToPrefs()
+        if (!prefs.hasValidApiConfig()) {
+            tvUpdateStatus.visibility = View.VISIBLE
+            tvUpdateStatus.text = "请先填写并保存 8082 服务器地址和账号"
+            return
+        }
+        btnCheckUpdate.isEnabled = false
+        tvUpdateStatus.visibility = View.VISIBLE
+        tvUpdateStatus.text = "正在从家庭服务器检查最新版本..."
+
+        ioExecutor.execute {
+            val info = TraccarClient.checkAndroidUpdate(
+                prefs.webUrl,
+                prefs.loginEmail,
+                prefs.loginPassword
+            )
+            mainHandler.post {
+                btnCheckUpdate.isEnabled = true
+                if (!info.ok) {
+                    tvUpdateStatus.text = info.message
+                    return@post
+                }
+                if (info.versionCode <= 0) {
+                    tvUpdateStatus.text = "管理员尚未在后台上传新版 APK"
+                    return@post
+                }
+                if (info.versionCode <= BuildConfig.VERSION_CODE) {
+                    tvUpdateStatus.text = "当前已是最新版本（v${BuildConfig.VERSION_NAME} / Build ${BuildConfig.VERSION_CODE}）"
+                    Toast.makeText(this, "当前已是最新版本", Toast.LENGTH_SHORT).show()
+                    return@post
+                }
+                if (info.downloadUrl.isBlank()) {
+                    tvUpdateStatus.text = "发现新版本 v${info.versionName}，但后台尚未上传 APK 文件"
+                    return@post
+                }
+
+                val sizeText = if (info.fileSize > 0) {
+                    String.format(Locale.US, "%.2f MB", info.fileSize / (1024.0 * 1024.0))
+                } else {
+                    "未知大小"
+                }
+                val logText = info.changelog.ifBlank { "常规功能升级与稳定性优化" }
+                tvUpdateStatus.text = "发现新版本 v${info.versionName} (Build ${info.versionCode}) · $sizeText"
+
+                AlertDialog.Builder(this)
+                    .setTitle("发现新版本 v${info.versionName}")
+                    .setMessage("当前版本：v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})\n最新版本：v${info.versionName} (Build ${info.versionCode})\n安装包大小：$sizeText\n\n更新内容：\n$logText")
+                    .setPositiveButton("立即下载更新") { _, _ ->
+                        startApkDownload(info)
+                    }
+                    .setNegativeButton("稍后再说", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun startApkDownload(info: AppUpdateInfo) {
+        isUpdatingApk = true
+        btnCheckUpdate.isEnabled = false
+        btnCheckUpdate.text = "下载中..."
+        progressUpdateApk.visibility = View.VISIBLE
+        progressUpdateApk.progress = 0
+        tvUpdateStatus.visibility = View.VISIBLE
+        tvUpdateStatus.text = "正在下载新版安装包..."
+
+        val destFile = File(File(cacheDir, "updates"), "family-locator-update.apk")
+        Thread({
+            val (ok, msg) = TraccarClient.downloadApkWithProgress(
+                downloadUrl = info.downloadUrl,
+                email = prefs.loginEmail,
+                password = prefs.loginPassword,
+                needsAuth = info.needsAuth,
+                destFile = destFile,
+                expectedSha256 = info.sha256
+            ) { downloaded, total ->
+                mainHandler.post {
+                    if (total > 0) {
+                        val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+                        progressUpdateApk.progress = pct
+                        tvUpdateStatus.text = String.format(
+                            Locale.US,
+                            "正在下载：%d%% (%.1f / %.1f MB)",
+                            pct,
+                            downloaded / (1024.0 * 1024.0),
+                            total / (1024.0 * 1024.0)
+                        )
+                    } else {
+                        tvUpdateStatus.text = String.format(
+                            Locale.US,
+                            "正在下载：%.1f MB...",
+                            downloaded / (1024.0 * 1024.0)
+                        )
+                    }
+                }
+            }
+            mainHandler.post {
+                isUpdatingApk = false
+                btnCheckUpdate.isEnabled = true
+                btnCheckUpdate.text = "检查更新"
+                if (ok) {
+                    progressUpdateApk.progress = 100
+                    tvUpdateStatus.text = "下载完成，正在拉起系统安装界面..."
+                    promptInstallApk(destFile)
+                } else {
+                    progressUpdateApk.visibility = View.GONE
+                    tvUpdateStatus.text = "更新失败：$msg"
+                    Toast.makeText(this, "下载失败：$msg", Toast.LENGTH_LONG).show()
+                }
+            }
+        }, "FamilyApkDownloader").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun promptInstallApk(apkFile: File) {
+        if (!canInstallApks()) {
+            pendingInstallApk = apkFile
+            AlertDialog.Builder(this)
+                .setTitle("需要允许安装应用权限")
+                .setMessage("安卓系统首次应用内升级需要开启「允许安装未知应用」开关，开启后返回本页面将自动开始安装。")
+                .setPositiveButton("去开启") { _, _ ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                            data = Uri.parse("package:$packageName")
+                        }
+                        startActivity(intent)
+                    }
+                }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
+        launchApkInstaller(apkFile)
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        runCatching {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+        }.onFailure { e ->
+            tvUpdateStatus.text = "拉起安装器失败：${e.message}"
+            Toast.makeText(this, "拉起安装器失败：${e.message}", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun updateTrackingUi() {

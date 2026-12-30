@@ -12,6 +12,7 @@ import {
   MapProviderOption
 } from '../model/FamilyModels';
 import {
+  checkHarmonyUpdate,
   fetchFamilyMembers,
   fetchLocateStatus,
   isValidHttpUrl,
@@ -24,6 +25,7 @@ import {
 const PREF_NAME: string = 'family_locator_prefs';
 const DEFAULT_DEVICE_ID: string = 'huawei01';
 const DEFAULT_INTERVAL_SEC: string = '30';
+const CURRENT_APP_VERSION: string = '2.3.0';
 
 @Entry
 @Component
@@ -54,6 +56,8 @@ struct Index {
   @State isRunning: boolean = false;
   @State reportStatus: string = '未开启定位守护';
   @State settingTip: string = '';
+  @State versionCheckTip: string = '';
+  @State isCheckingVersion: boolean = false;
   @State lastLat: string = '--';
   @State lastLon: string = '--';
   @State lastBatt: number = 0;
@@ -173,6 +177,27 @@ struct Index {
       this.pushDevicesToMap();
     } else {
       this.settingTip = `保存成功，但拉取设备失败：${res.message}`;
+    }
+  }
+
+  private async checkServerVersion(): Promise<void> {
+    if (this.isCheckingVersion) {
+      return;
+    }
+    this.saveSettingsOnly();
+    this.isCheckingVersion = true;
+    this.versionCheckTip = '正在从家庭服务器检查最新版本...';
+    const res = await checkHarmonyUpdate(this.webUrl, this.loginEmail, this.loginPassword);
+    this.isCheckingVersion = false;
+    if (!res.ok) {
+      this.versionCheckTip = res.message;
+      return;
+    }
+    if (res.latestVersion.length === 0 || res.latestVersion === CURRENT_APP_VERSION) {
+      this.versionCheckTip = `当前已是最新版本（v${CURRENT_APP_VERSION}）`;
+    } else {
+      const logPart = res.changelog.length > 0 ? `\n更新说明：${res.changelog}` : '';
+      this.versionCheckTip = `发现新版本 v${res.latestVersion}（当前 v${CURRENT_APP_VERSION}）${logPart}\n鸿蒙系统限制应用内侧载，请在电脑用 DevEco Studio 拉取最新代码覆盖编译安装。`;
     }
   }
 
@@ -1342,6 +1367,47 @@ struct Index {
         .backgroundColor('#FFFFFF')
         .borderRadius(18)
         .alignItems(HorizontalAlign.Start)
+        .shadow({ radius: 12, color: '#0D000000', offsetX: 0, offsetY: 3 })
+
+        // 应用版本检查卡片（鸿蒙受系统限制，提供版本提醒与更新指引）
+        Column({ space: 8 }) {
+          Row() {
+            Column({ space: 3 }) {
+              Text('应用版本检查')
+                .fontSize(15)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#111827')
+              Text(`当前版本：v${CURRENT_APP_VERSION}`)
+                .fontSize(12)
+                .fontColor('#6B7280')
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Button(this.isCheckingVersion ? '检查中...' : '检查更新')
+              .height(34)
+              .fontSize(13)
+              .fontColor('#0A59F7')
+              .backgroundColor('#EFF6FF')
+              .borderRadius(17)
+              .onClick(() => {
+                this.checkServerVersion();
+              })
+          }
+          .width('100%')
+
+          if (this.versionCheckTip.length > 0) {
+            Text(this.versionCheckTip)
+              .fontSize(12)
+              .fontColor('#374151')
+              .lineHeight(18)
+              .width('100%')
+          }
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor('#FFFFFF')
+        .borderRadius(18)
         .shadow({ radius: 12, color: '#0D000000', offsetX: 0, offsetY: 3 })
 
         // 原版 Traccar 管理后台快捷入口

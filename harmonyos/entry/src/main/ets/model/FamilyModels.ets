@@ -92,6 +92,13 @@ export interface DeviceCommandResult {
   error: string;
 }
 
+export interface HarmonyUpdateInfo {
+  ok: boolean;
+  latestVersion: string;
+  changelog: string;
+  message: string;
+}
+
 export function getProviderTitle(id: MapProviderId): string {
   for (let i = 0; i < MAP_PROVIDERS.length; i++) {
     if (MAP_PROVIDERS[i].id === id) {
