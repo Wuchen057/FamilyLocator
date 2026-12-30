@@ -63,6 +63,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var settingsProviderGrid: LinearLayout
     private lateinit var memberCardsScroll: HorizontalScrollView
     private lateinit var memberCardsRow: LinearLayout
+    private lateinit var locateAllBar: LinearLayout
+    private lateinit var btnLocateAll: TextView
+    private lateinit var tvLocateProgress: TextView
     private lateinit var emptyConfigBanner: LinearLayout
     private lateinit var tvBannerTitle: TextView
     private lateinit var tvBannerSub: TextView
@@ -97,6 +100,10 @@ class MainActivity : AppCompatActivity() {
     private var members: List<FamilyMember> = emptyList()
     private var selectedMemberId = -1
     private var isSyncing = false
+    private var isLocatingAll = false
+    private val locatingDeviceIds = HashSet<Int>()
+    private var locatePollRunnable: Runnable? = null
+    private var hideProgressRunnable: Runnable? = null
 
     private val autoSyncRunnable = object : Runnable {
         override fun run() {
@@ -157,6 +164,8 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         TrackingState.onUpdate = null
         mainHandler.removeCallbacks(autoSyncRunnable)
+        locatePollRunnable?.let { mainHandler.removeCallbacks(it) }
+        hideProgressRunnable?.let { mainHandler.removeCallbacks(it) }
         ioExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -175,6 +184,9 @@ class MainActivity : AppCompatActivity() {
         settingsProviderGrid = findViewById(R.id.settingsProviderGrid)
         memberCardsScroll = findViewById(R.id.memberCardsScroll)
         memberCardsRow = findViewById(R.id.memberCardsRow)
+        locateAllBar = findViewById(R.id.locateAllBar)
+        btnLocateAll = findViewById(R.id.btnLocateAll)
+        tvLocateProgress = findViewById(R.id.tvLocateProgress)
         emptyConfigBanner = findViewById(R.id.emptyConfigBanner)
         tvBannerTitle = findViewById(R.id.tvBannerTitle)
         tvBannerSub = findViewById(R.id.tvBannerSub)
@@ -240,6 +252,7 @@ class MainActivity : AppCompatActivity() {
             runMapJs("window.fitAllDevices()")
         }
         findViewById<TextView>(R.id.btnRefreshMap).setOnClickListener { syncMembers() }
+        btnLocateAll.setOnClickListener { triggerLocateRequest(null) }
 
         btnBannerAction.setOnClickListener {
             if (prefs.hasValidApiConfig()) {
@@ -437,6 +450,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderMemberCards() {
         if (members.isEmpty()) {
+            locateAllBar.visibility = View.GONE
             memberCardsScroll.visibility = View.GONE
             emptyConfigBanner.visibility = View.VISIBLE
             if (prefs.hasValidApiConfig()) {
@@ -452,14 +466,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         emptyConfigBanner.visibility = View.GONE
+        locateAllBar.visibility = View.VISIBLE
         memberCardsScroll.visibility = View.VISIBLE
+        btnLocateAll.text = if (isLocatingAll) "📡 正在呼叫家人..." else "📡 实时获取家人位置"
         memberCardsRow.removeAllViews()
 
         for ((idx, m) in members.withIndex()) {
             val selected = selectedMemberId == m.id
+            val isLocatingOne = locatingDeviceIds.contains(m.id)
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), dp(12), dp(12), dp(12))
+                setPadding(dp(12), dp(10), dp(12), dp(10))
                 elevation = dp(4).toFloat()
                 background = GradientDrawable().apply {
                     cornerRadius = dp(18).toFloat()
@@ -469,7 +486,7 @@ class MainActivity : AppCompatActivity() {
                         Color.parseColor(if (selected) "#0A59F7" else "#EAECEF")
                     )
                 }
-                layoutParams = LinearLayout.LayoutParams(dp(166), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(172), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                     if (idx > 0) marginStart = dp(10)
                 }
                 setOnClickListener {
@@ -547,10 +564,183 @@ class MainActivity : AppCompatActivity() {
             bottomRow.addView(tvBatt)
             bottomRow.addView(tvSpeed)
 
+            val btnLocateOne = TextView(this).apply {
+                text = if (isLocatingOne) "正在定位..." else "📍 立即定位"
+                textSize = 11f
+                gravity = Gravity.CENTER
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setTextColor(Color.parseColor(if (isLocatingOne) "#FFFFFF" else "#0A59F7"))
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(10).toFloat()
+                    setColor(Color.parseColor(if (isLocatingOne) "#0A59F7" else "#EFF6FF"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+                setOnClickListener {
+                    selectedMemberId = m.id
+                    runMapJs("window.focusDevice(${m.id})")
+                    triggerLocateRequest(m)
+                }
+            }
+
             card.addView(topRow)
             card.addView(bottomRow)
+            card.addView(btnLocateOne)
             memberCardsRow.addView(card)
         }
+    }
+
+    private fun showLocateProgress(text: String, autoHideMs: Long = 0L) {
+        hideProgressRunnable?.let { mainHandler.removeCallbacks(it) }
+        tvLocateProgress.text = text
+        tvLocateProgress.visibility = View.VISIBLE
+        if (autoHideMs > 0L) {
+            val r = Runnable { tvLocateProgress.visibility = View.GONE }
+            hideProgressRunnable = r
+            mainHandler.postDelayed(r, autoHideMs)
+        }
+    }
+
+    private fun triggerLocateRequest(target: FamilyMember?) {
+        if (!prefs.hasValidApiConfig()) {
+            Toast.makeText(this, "请先在「设置」填写服务器与账号", Toast.LENGTH_SHORT).show()
+            switchTab(2)
+            return
+        }
+        locatePollRunnable?.let { mainHandler.removeCallbacks(it) }
+
+        if (target == null) {
+            isLocatingAll = true
+            locatingDeviceIds.clear()
+            members.filter { it.uniqueId != prefs.deviceId }.forEach { locatingDeviceIds.add(it.id) }
+            showLocateProgress("正在向家人发送实时定位指令...")
+        } else {
+            locatingDeviceIds.add(target.id)
+            showLocateProgress("正在呼叫 ${target.name} 实时定位...")
+        }
+        renderMemberCards()
+
+        ioExecutor.execute {
+            val res = TraccarClient.requestLocate(
+                webUrl = prefs.webUrl,
+                email = prefs.loginEmail,
+                password = prefs.loginPassword,
+                targetDeviceId = target?.id,
+                excludeUniqueId = if (target == null) prefs.deviceId else null
+            )
+            mainHandler.post {
+                if (!res.ok) {
+                    isLocatingAll = false
+                    locatingDeviceIds.clear()
+                    renderMemberCards()
+                    showLocateProgress(res.message, autoHideMs = 4500L)
+                    Toast.makeText(this, res.message, Toast.LENGTH_SHORT).show()
+                    return@post
+                }
+
+                locatingDeviceIds.clear()
+                res.targets.filter { it.status != "completed" }.forEach { locatingDeviceIds.add(it.deviceId) }
+                renderMemberCards()
+
+                if (res.done && res.completedCount > 0) {
+                    isLocatingAll = false
+                    locatingDeviceIds.clear()
+                    renderMemberCards()
+                    syncMembers()
+                    val msg = if (target != null) "${target.name} 位置已是最新！" else "已更新 ${res.completedCount} 台最新位置！"
+                    showLocateProgress(msg, autoHideMs = 4000L)
+                    return@post
+                }
+
+                val anyOffline = res.targets.any { !it.listenerOnline }
+                val tip = if (target != null) {
+                    if (anyOffline) "已发送，${target.name} 后台可能未开，等待中..." else "已呼叫 ${target.name}，等待实时回报..."
+                } else {
+                    "已呼叫 ${res.totalCount} 台设备，等待实时回报..."
+                }
+                showLocateProgress(tip)
+                startLocateStatusPolling(
+                    batchId = res.batchId,
+                    targetName = target?.name,
+                    focusDeviceId = target?.id,
+                    lastCompleted = res.completedCount,
+                    attempt = 0
+                )
+            }
+        }
+    }
+
+    private fun startLocateStatusPolling(
+        batchId: String,
+        targetName: String?,
+        focusDeviceId: Int?,
+        lastCompleted: Int,
+        attempt: Int
+    ) {
+        val runnable = Runnable {
+            ioExecutor.execute {
+                val st = TraccarClient.fetchLocateStatus(
+                    prefs.webUrl,
+                    prefs.loginEmail,
+                    prefs.loginPassword,
+                    batchId
+                )
+                mainHandler.post {
+                    if (!st.ok) {
+                        isLocatingAll = false
+                        locatingDeviceIds.clear()
+                        renderMemberCards()
+                        showLocateProgress("查询定位进度失败", autoHideMs = 3500L)
+                        return@post
+                    }
+
+                    var newCompleted = lastCompleted
+                    if (st.completedCount > lastCompleted) {
+                        newCompleted = st.completedCount
+                        syncMembers()
+                        if (focusDeviceId != null) {
+                            runMapJs("window.focusDevice($focusDeviceId)")
+                        }
+                    }
+
+                    locatingDeviceIds.clear()
+                    st.targets.filter { it.status == "pending" || it.status == "delivered" }
+                        .forEach { locatingDeviceIds.add(it.deviceId) }
+                    renderMemberCards()
+
+                    val reachedTimeout = attempt >= 11 // 12 * 1.5s = 18s
+                    if (st.done || reachedTimeout) {
+                        isLocatingAll = false
+                        locatingDeviceIds.clear()
+                        renderMemberCards()
+                        syncMembers()
+                        val msg = when {
+                            st.completedCount >= st.totalCount && st.totalCount > 0 ->
+                                if (targetName != null) "${targetName} 已更新实时位置！" else "全部 ${st.totalCount} 台已更新最新位置！"
+                            st.completedCount > 0 ->
+                                "已更新 ${st.completedCount}/${st.totalCount} 台（其余可能离线）"
+                            else ->
+                                if (targetName != null) "${targetName} 暂未响应（可能离线或未开守护）" else "暂未收到设备响应（可能离线或未开守护）"
+                        }
+                        showLocateProgress(msg, autoHideMs = 5000L)
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    } else {
+                        val waitText = if (targetName != null) {
+                            "等待 ${targetName} 回报坐标 (${(attempt + 1) * 15 / 10}s)..."
+                        } else {
+                            "已收到 ${st.completedCount}/${st.totalCount} 台，继续等待..."
+                        }
+                        showLocateProgress(waitText)
+                        startLocateStatusPolling(batchId, targetName, focusDeviceId, newCompleted, attempt + 1)
+                    }
+                }
+            }
+        }
+        locatePollRunnable = runnable
+        mainHandler.postDelayed(runnable, 1500L)
     }
 
     private fun pushMembersToMap() {
@@ -619,10 +809,11 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val batt = LocationTrackingService.readBatteryPercent(this)
+        val speedKnots = if (loc.hasSpeed() && loc.speed > 0f) loc.speed * 1.943844 else 0.0
         TrackingState.statusText = "正在立即上报..."
         updateTrackingUi()
         ioExecutor.execute {
-            val (ok, msg) = TraccarClient.reportLocation(prefs.gpsUrl, prefs.deviceId, loc.latitude, loc.longitude, batt)
+            val (ok, msg) = TraccarClient.reportLocation(prefs.gpsUrl, prefs.deviceId, loc.latitude, loc.longitude, batt, speedKnots)
             mainHandler.post {
                 if (ok) {
                     TrackingState.lastLat = String.format(Locale.US, "%.6f", loc.latitude)

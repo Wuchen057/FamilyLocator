@@ -71,6 +71,12 @@ class FamilyServerTestCase(unittest.TestCase):
         fs.auth_failures.clear()
         fs.recent_events.clear()
         fs.insert_counters.clear()
+        with fs.cmd_lock:
+            fs.server_stopping = False
+            fs.device_conds.clear()
+            fs.device_poll_last_seen.clear()
+            fs.pending_locate_cmds.clear()
+            fs.locate_batches.clear()
 
         fs.init_db()
 
@@ -89,6 +95,7 @@ class FamilyServerTestCase(unittest.TestCase):
         self.admin_auth = {"Authorization": basic_auth_header("admin@home.com", "123456")}
 
     def tearDown(self):
+        fs.wake_all_command_pollers()
         self.web_srv.shutdown()
         self.web_srv.server_close()
         self.gps_srv.shutdown()
@@ -242,6 +249,97 @@ class FamilyServerTestCase(unittest.TestCase):
         # 达到阈值后返回 429
         code, _, _ = http_req(f"{self.web_base}/api/devices", headers=bad_auth)
         self.assertEqual(code, 429)
+
+    def test_on_demand_locate_long_polling_and_isolation(self):
+        # 创建一个只能看到 huawei01 和 redmi01 的普通成员账号（无权看 vivo01）
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO users (email, password, name, is_admin, allowed_unique_ids) VALUES (?, ?, ?, 0, ?)",
+            ("partner@home.com", fs.hash_password("pass123"), "对象", '["huawei01", "redmi01"]'),
+        )
+        conn.commit()
+        vivo_id = conn.execute("SELECT id FROM devices WHERE unique_id = 'vivo01'").fetchone()[0]
+        huawei_id = conn.execute("SELECT id FROM devices WHERE unique_id = 'huawei01'").fetchone()[0]
+        conn.close()
+
+        partner_auth = {"Authorization": basic_auth_header("partner@home.com", "pass123")}
+
+        # 1) 普通成员越权点名 vivo01 应被拒绝 403
+        code, _, _ = http_req(
+            f"{self.web_base}/api/commands/locate",
+            method="POST",
+            headers={**partner_auth, "Content-Type": "application/json"},
+            data=json.dumps({"deviceId": vivo_id}).encode("utf-8"),
+        )
+        self.assertEqual(code, 403)
+
+        # 2) 模拟 huawei01 在后台开启长轮询监听
+        poller_result = {}
+
+        def _poller():
+            c, b, _ = http_req(
+                f"{self.web_base}/api/device/command?id=huawei01&wait=8",
+                headers=self.admin_auth,
+            )
+            poller_result["code"] = c
+            poller_result["body"] = json.loads(b.decode("utf-8"))
+
+        t = threading.Thread(target=_poller, daemon=True)
+        t.start()
+
+        # 等待 poller 注册上线
+        for _ in range(30):
+            if fs.is_command_listener_online("huawei01"):
+                break
+            threading.Event().wait(0.05)
+        self.assertTrue(fs.is_command_listener_online("huawei01"))
+
+        # 3) 对象点名 huawei01（授权范围内）
+        code, body, _ = http_req(
+            f"{self.web_base}/api/commands/locate",
+            method="POST",
+            headers={**partner_auth, "Content-Type": "application/json"},
+            data=json.dumps({"deviceId": huawei_id}).encode("utf-8"),
+        )
+        self.assertEqual(code, 200)
+        batch = json.loads(body.decode("utf-8"))
+        self.assertTrue(batch["ok"])
+        batch_id = batch["batchId"]
+        self.assertEqual(batch["totalCount"], 1)
+
+        # 长轮询应瞬间被唤醒并拿到 locate 指令
+        t.join(timeout=3.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(poller_result["code"], 200)
+        self.assertTrue(poller_result["body"]["hasCommand"])
+        self.assertEqual(poller_result["body"]["action"], "locate")
+
+        # 4) huawei01 收到指令后立刻上报新坐标，批次状态应自动变为 completed & done=True
+        code, _, _ = http_req(
+            f"{self.web_base}/report?id=huawei01&lat=30.6586&lon=104.0648&batt=91&speed=2.5"
+        )
+        self.assertEqual(code, 200)
+
+        code, body, _ = http_req(
+            f"{self.web_base}/api/commands/status?batchId={batch_id}",
+            headers=partner_auth,
+        )
+        self.assertEqual(code, 200)
+        st = json.loads(body.decode("utf-8"))
+        self.assertTrue(st["done"])
+        self.assertEqual(st["completedCount"], 1)
+        self.assertEqual(st["targets"][0]["status"], "completed")
+
+        # 5) 批量点名所有授权家人（自动排除自己 redmi01）
+        code, body, _ = http_req(
+            f"{self.web_base}/api/commands/locate",
+            method="POST",
+            headers={**partner_auth, "Content-Type": "application/json"},
+            data=json.dumps({"all": True, "excludeUniqueId": "redmi01"}).encode("utf-8"),
+        )
+        self.assertEqual(code, 200)
+        all_res = json.loads(body.decode("utf-8"))
+        self.assertEqual([x["uniqueId"] for x in all_res["targets"]], ["huawei01"])
 
 
 if __name__ == "__main__":

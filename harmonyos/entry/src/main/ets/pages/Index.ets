@@ -13,9 +13,12 @@ import {
 } from '../model/FamilyModels';
 import {
   fetchFamilyMembers,
+  fetchLocateStatus,
   isValidHttpUrl,
   normalizeServerUrl,
-  reportLocationToTraccar
+  pollDeviceCommand,
+  reportLocationToTraccar,
+  requestFamilyLocate
 } from '../services/TraccarApi';
 
 const PREF_NAME: string = 'family_locator_prefs';
@@ -43,6 +46,9 @@ struct Index {
   @State selectedMemberId: number = -1;
   @State syncStatus: string = '等待同步';
   @State isSyncing: boolean = false;
+  @State isLocatingAll: boolean = false;
+  @State locatingDeviceIds: Array<number> = [];
+  @State locateProgressText: string = '';
 
   // 本机上报状态
   @State isRunning: boolean = false;
@@ -60,6 +66,10 @@ struct Index {
   private dataPref: preferences.Preferences | null = null;
   private mapPageReady: boolean = false;
   private syncTimer: number = -1;
+  private locateStatusTimer: number = -1;
+  private hideProgressTimer: number = -1;
+  private pollSessionSeq: number = 0;
+  private onDemandLocating: boolean = false;
 
   aboutToAppear(): void {
     this.lastBatt = batteryInfo.batterySOC;
@@ -72,8 +82,13 @@ struct Index {
       clearInterval(this.syncTimer);
       this.syncTimer = -1;
     }
-    if (this.isRunning) {
-      this.stopTracking();
+    if (this.locateStatusTimer !== -1) {
+      clearTimeout(this.locateStatusTimer);
+      this.locateStatusTimer = -1;
+    }
+    if (this.hideProgressTimer !== -1) {
+      clearTimeout(this.hideProgressTimer);
+      this.hideProgressTimer = -1;
     }
   }
 
@@ -214,24 +229,257 @@ struct Index {
     }
   }
 
+  // ==================== 主动实时定位（点名家人） ====================
+  private showLocateProgress(text: string, autoHideMs: number = 0): void {
+    if (this.hideProgressTimer !== -1) {
+      clearTimeout(this.hideProgressTimer);
+      this.hideProgressTimer = -1;
+    }
+    this.locateProgressText = text;
+    if (autoHideMs > 0) {
+      this.hideProgressTimer = setTimeout(() => {
+        this.locateProgressText = '';
+        this.hideProgressTimer = -1;
+      }, autoHideMs);
+    }
+  }
+
+  private async triggerLocateRequest(target?: FamilyMember): Promise<void> {
+    if (!this.hasValidApiConfig()) {
+      this.showLocateProgress('请先在「设置」填写服务器与账号', 3500);
+      this.currentTab = 2;
+      this.tabsController.changeIndex(2);
+      return;
+    }
+    if (this.locateStatusTimer !== -1) {
+      clearTimeout(this.locateStatusTimer);
+      this.locateStatusTimer = -1;
+    }
+
+    if (target) {
+      if (this.locatingDeviceIds.indexOf(target.id) < 0) {
+        this.locatingDeviceIds = this.locatingDeviceIds.concat([target.id]);
+      }
+      this.showLocateProgress(`正在呼叫 ${target.name} 实时定位...`);
+    } else {
+      this.isLocatingAll = true;
+      const ids: Array<number> = [];
+      for (let i = 0; i < this.members.length; i++) {
+        if (this.members[i].uniqueId !== this.deviceId) {
+          ids.push(this.members[i].id);
+        }
+      }
+      this.locatingDeviceIds = ids;
+      this.showLocateProgress('正在向家人发送实时定位指令...');
+    }
+
+    const res = await requestFamilyLocate(
+      this.webUrl,
+      this.loginEmail,
+      this.loginPassword,
+      target ? target.id : undefined,
+      target ? undefined : this.deviceId
+    );
+
+    if (!res.ok) {
+      this.isLocatingAll = false;
+      this.locatingDeviceIds = [];
+      this.showLocateProgress(res.message || '发起定位失败', 4500);
+      return;
+    }
+
+    const pendingIds: Array<number> = [];
+    let anyOffline: boolean = false;
+    for (let i = 0; i < res.targets.length; i++) {
+      if (res.targets[i].status !== 'completed') {
+        pendingIds.push(res.targets[i].deviceId);
+      }
+      if (!res.targets[i].listenerOnline) {
+        anyOffline = true;
+      }
+    }
+    this.locatingDeviceIds = pendingIds;
+
+    if (res.done && res.completedCount > 0) {
+      this.isLocatingAll = false;
+      this.locatingDeviceIds = [];
+      await this.syncMembers();
+      const okMsg = target ? `${target.name} 位置已是最新！` : `已更新 ${res.completedCount} 台最新位置！`;
+      this.showLocateProgress(okMsg, 4000);
+      return;
+    }
+
+    const waitTip = target
+      ? (anyOffline ? `已发送，${target.name} 后台可能未开，等待中...` : `已呼叫 ${target.name}，等待实时回报...`)
+      : `已呼叫 ${res.totalCount} 台设备，等待实时回报...`;
+    this.showLocateProgress(waitTip);
+
+    this.scheduleLocateStatusPoll(
+      res.batchId,
+      target ? target.name : '',
+      target ? target.id : -1,
+      res.completedCount,
+      0
+    );
+  }
+
+  private scheduleLocateStatusPoll(
+    batchId: string,
+    targetName: string,
+    focusDeviceId: number,
+    lastCompleted: number,
+    attempt: number
+  ): void {
+    this.locateStatusTimer = setTimeout(async () => {
+      this.locateStatusTimer = -1;
+      const st = await fetchLocateStatus(this.webUrl, this.loginEmail, this.loginPassword, batchId);
+      if (!st.ok) {
+        this.isLocatingAll = false;
+        this.locatingDeviceIds = [];
+        this.showLocateProgress('查询定位进度失败', 3500);
+        return;
+      }
+
+      let newCompleted = lastCompleted;
+      if (st.completedCount > lastCompleted) {
+        newCompleted = st.completedCount;
+        await this.syncMembers();
+        if (focusDeviceId >= 0) {
+          this.runMapJs(`window.focusDevice(${focusDeviceId})`);
+        }
+      }
+
+      const activeIds: Array<number> = [];
+      for (let i = 0; i < st.targets.length; i++) {
+        if (st.targets[i].status === 'pending' || st.targets[i].status === 'delivered') {
+          activeIds.push(st.targets[i].deviceId);
+        }
+      }
+      this.locatingDeviceIds = activeIds;
+
+      const reachedTimeout = attempt >= 11;
+      if (st.done || reachedTimeout) {
+        this.isLocatingAll = false;
+        this.locatingDeviceIds = [];
+        await this.syncMembers();
+        let doneMsg = '';
+        if (st.completedCount >= st.totalCount && st.totalCount > 0) {
+          doneMsg = targetName.length > 0 ? `${targetName} 已更新实时位置！` : `全部 ${st.totalCount} 台已更新最新位置！`;
+        } else if (st.completedCount > 0) {
+          doneMsg = `已更新 ${st.completedCount}/${st.totalCount} 台（其余可能离线）`;
+        } else {
+          doneMsg = targetName.length > 0
+            ? `${targetName} 暂未响应（可能离线或未开守护）`
+            : '暂未收到设备响应（可能离线或未开守护）';
+        }
+        this.showLocateProgress(doneMsg, 5000);
+      } else {
+        const secStr = Math.floor(((attempt + 1) * 15) / 10);
+        const progressTip = targetName.length > 0
+          ? `等待 ${targetName} 回报坐标 (${secStr}s)...`
+          : `已收到 ${st.completedCount}/${st.totalCount} 台，继续等待...`;
+        this.showLocateProgress(progressTip);
+        this.scheduleLocateStatusPoll(batchId, targetName, focusDeviceId, newCompleted, attempt + 1);
+      }
+    }, 1500);
+  }
+
+  private delayMs(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      setTimeout(() => {
+        resolve();
+      }, ms);
+    });
+  }
+
+  private async startCommandPollingLoop(sessionId: number): Promise<void> {
+    while (this.isRunning && this.pollSessionSeq === sessionId) {
+      if (!isValidHttpUrl(normalizeServerUrl(this.webUrl))) {
+        await this.delayMs(5000);
+        continue;
+      }
+      const cmd = await pollDeviceCommand(
+        this.webUrl,
+        this.loginEmail,
+        this.loginPassword,
+        this.gpsUrl,
+        this.deviceId,
+        25
+      );
+      if (!this.isRunning || this.pollSessionSeq !== sessionId) {
+        break;
+      }
+      if (cmd.hasCommand && cmd.action === 'locate') {
+        const who = cmd.requestedBy.length > 0 ? cmd.requestedBy : '家人';
+        this.handleOnDemandLocate(who);
+      } else if (cmd.error.length > 0) {
+        await this.delayMs(5000);
+      }
+    }
+  }
+
+  private async handleOnDemandLocate(requestedBy: string): Promise<void> {
+    if (this.onDemandLocating) {
+      return;
+    }
+    this.onDemandLocating = true;
+    this.reportStatus = `收到 ${requestedBy} 的实时定位请求，正在定位...`;
+    try {
+      let loc: geoLocationManager.Location | null = null;
+      try {
+        const req: geoLocationManager.SingleLocationRequest = {
+          locatingPriority: geoLocationManager.LocatingPriority.PRIORITY_LOCATING_SPEED,
+          locatingTimeoutMs: 10000
+        };
+        loc = await geoLocationManager.getCurrentLocation(req);
+      } catch (_singleErr) {
+        try {
+          loc = geoLocationManager.getLastLocation();
+        } catch (_lastErr) {
+          loc = null;
+        }
+      }
+      if (loc) {
+        this.lastLat = loc.latitude.toFixed(6);
+        this.lastLon = loc.longitude.toFixed(6);
+        this.lastBatt = batteryInfo.batterySOC;
+        const speedKnots = loc.speed > 0 ? loc.speed * 1.943844 : 0;
+        await this.performReport(loc.latitude, loc.longitude, this.lastBatt, speedKnots, `已响应 ${requestedBy} 实时定位`);
+      } else {
+        this.reportStatus = `收到 ${requestedBy} 请求，但暂未获取到定位`;
+      }
+    } finally {
+      this.onDemandLocating = false;
+    }
+  }
+
   // ==================== 定位上报与后台保活 ====================
   private locationCallback = (location: geoLocationManager.Location): void => {
     this.lastLat = location.latitude.toFixed(6);
     this.lastLon = location.longitude.toFixed(6);
     this.lastBatt = batteryInfo.batterySOC;
-    this.performReport(location.latitude, location.longitude, this.lastBatt);
+    const speedKnots = location.speed > 0 ? location.speed * 1.943844 : 0;
+    this.performReport(location.latitude, location.longitude, this.lastBatt, speedKnots);
   };
 
-  private async performReport(lat: number, lon: number, batt: number): Promise<void> {
+  private async performReport(
+    lat: number,
+    lon: number,
+    batt: number,
+    speedKnots: number = 0,
+    customPrefix: string = ''
+  ): Promise<void> {
     try {
-      await reportLocationToTraccar(this.gpsUrl, this.deviceId, lat, lon, batt);
+      await reportLocationToTraccar(this.gpsUrl, this.deviceId, lat, lon, batt, speedKnots);
       const now = new Date();
       const hh = now.getHours().toString().padStart(2, '0');
       const mm = now.getMinutes().toString().padStart(2, '0');
       const ss = now.getSeconds().toString().padStart(2, '0');
       this.lastTime = `${hh}:${mm}:${ss}`;
       this.sendCount += 1;
-      this.reportStatus = `后台守护中 · 已上报 ${this.sendCount} 次`;
+      this.reportStatus = customPrefix.length > 0
+        ? `${customPrefix} · ${this.lastTime}（共 ${this.sendCount} 次）`
+        : `后台守护中 · 已上报 ${this.sendCount} 次`;
       if (this.hasValidApiConfig()) {
         this.syncMembers();
       }
@@ -328,6 +576,8 @@ struct Index {
       geoLocationManager.on('locationChange', request, this.locationCallback);
       this.isRunning = true;
       this.reportStatus = '守护已启动，等待首个定位...';
+      this.pollSessionSeq += 1;
+      this.startCommandPollingLoop(this.pollSessionSeq);
     } catch (err) {
       const e = err as BusinessError;
       this.reportStatus = `启动定位失败: ${e.message}`;
@@ -335,6 +585,7 @@ struct Index {
   }
 
   private async stopTracking(): Promise<void> {
+    this.pollSessionSeq += 1;
     try {
       geoLocationManager.off('locationChange', this.locationCallback);
     } catch (err) {
@@ -366,7 +617,8 @@ struct Index {
       this.lastLat = loc.latitude.toFixed(6);
       this.lastLon = loc.longitude.toFixed(6);
       this.lastBatt = batteryInfo.batterySOC;
-      await this.performReport(loc.latitude, loc.longitude, this.lastBatt);
+      const speedKnots = loc.speed > 0 ? loc.speed * 1.943844 : 0;
+      await this.performReport(loc.latitude, loc.longitude, this.lastBatt, speedKnots);
     } catch (err) {
       const e = err as BusinessError;
       this.reportStatus = `单次定位失败(${e.code}): ${e.message}`;
@@ -461,8 +713,22 @@ struct Index {
           .fontColor('#6B7280')
       }
       .width('100%')
+
+      Button(this.locatingDeviceIds.indexOf(member.id) >= 0 ? '正在定位...' : '📍 立即定位')
+        .width('100%')
+        .height(30)
+        .fontSize(11)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(this.locatingDeviceIds.indexOf(member.id) >= 0 ? '#FFFFFF' : '#0A59F7')
+        .backgroundColor(this.locatingDeviceIds.indexOf(member.id) >= 0 ? '#0A59F7' : '#EFF6FF')
+        .borderRadius(10)
+        .onClick(() => {
+          this.selectedMemberId = member.id;
+          this.runMapJs(`window.focusDevice(${member.id})`);
+          this.triggerLocateRequest(member);
+        })
     }
-    .width(164)
+    .width(172)
     .padding(12)
     .backgroundColor('#FAFFFFFF')
     .borderRadius(18)
@@ -624,16 +890,46 @@ struct Index {
           this.syncMembers();
         })
       }
-      .position({ right: 14, bottom: 136 })
+      .position({ right: 14, bottom: 208 })
 
-      // 底部悬浮家人卡片轮播 / 未配置引导条
+      // 底部实时点名条 + 家人卡片轮播 / 未配置引导条
       Column() {
         if (this.members.length > 0) {
+          Row({ space: 8 }) {
+            Button(this.isLocatingAll ? '📡 正在呼叫家人...' : '📡 实时获取家人位置')
+              .height(36)
+              .fontSize(12)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#FFFFFF')
+              .backgroundColor('#0A59F7')
+              .borderRadius(18)
+              .padding({ left: 14, right: 14 })
+              .shadow({ radius: 12, color: '#330A59F7', offsetX: 0, offsetY: 4 })
+              .onClick(() => {
+                this.triggerLocateRequest();
+              })
+
+            if (this.locateProgressText.length > 0) {
+              Text(this.locateProgressText)
+                .fontSize(11)
+                .fontColor('#1F2937')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                .backgroundColor('#F0FFFFFF')
+                .borderRadius(14)
+                .shadow({ radius: 10, color: '#1F000000', offsetX: 0, offsetY: 3 })
+                .layoutWeight(1)
+            }
+          }
+          .width('100%')
+          .padding({ left: 14, right: 14, bottom: 6 })
+
           Scroll() {
             Row({ space: 10 }) {
               ForEach(this.members, (member: FamilyMember) => {
                 this.FamilyMemberCard(member)
-              }, (member: FamilyMember) => `${member.id}_${member.lat}_${member.lon}_${member.battery}`)
+              }, (member: FamilyMember) => `${member.id}_${member.lat}_${member.lon}_${member.battery}_${this.locatingDeviceIds.indexOf(member.id) >= 0}`)
             }
             .padding({ left: 14, right: 14, top: 4, bottom: 10 })
           }

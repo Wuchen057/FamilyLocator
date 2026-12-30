@@ -34,7 +34,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-APP_VERSION = "2.1.0-termux"
+APP_VERSION = "2.2.0-termux"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "family_locator.db"))
 WEB_PORT = int(os.environ.get("WEB_PORT", "8082"))
@@ -69,6 +69,19 @@ battery_state_lock = threading.Lock()
 battery_state = {"available": False, "reason": "pending"}
 battery_refreshing = False
 battery_last_attempt = 0.0
+
+# 实时点名（主动定位）指令调度器：基于 Condition 实现毫秒级长轮询唤醒
+cmd_lock = threading.Lock()
+device_conds = {}  # unique_id -> threading.Condition(cmd_lock)
+device_poll_last_seen = {}  # unique_id -> epoch_sec
+pending_locate_cmds = {}  # unique_id -> cmd dict
+locate_batches = {}  # batch_id -> batch dict
+server_stopping = False
+
+LOCATE_CMD_TTL_SEC = 30.0
+LOCATE_COOLDOWN_SEC = 12.0
+COMMAND_LISTENER_ONLINE_SEC = 45.0
+MAX_LONG_POLL_SEC = 25
 
 # ==================== 日志初始化 ====================
 logger = logging.getLogger("family_locator")
@@ -422,9 +435,206 @@ def record_position(
         finally:
             conn.close()
 
+    mark_locate_command_completed(unique_id)
     batt_str = f"{int(batt)}%" if batt >= 0 else "--"
     add_event("GPS", f"{device_name}({unique_id}) 上报成功 · 电量 {batt_str} · ({lat:.5f}, {lon:.5f})")
     return True, 200, "OK"
+
+
+# ==================== 主动实时定位（点名）指令调度 ====================
+def _get_device_cond_unlocked(unique_id: str) -> threading.Condition:
+    cond = device_conds.get(unique_id)
+    if cond is None:
+        cond = threading.Condition(cmd_lock)
+        device_conds[unique_id] = cond
+    return cond
+
+
+def _prune_old_batches_unlocked(now: float) -> None:
+    expired_ids = [
+        bid for bid, b in locate_batches.items() if now - b["created_at"] > 300.0
+    ]
+    for bid in expired_ids:
+        locate_batches.pop(bid, None)
+
+
+def is_command_listener_online(unique_id: str, now: float = None) -> bool:
+    ts = now if now is not None else time.time()
+    with cmd_lock:
+        last_seen = device_poll_last_seen.get(unique_id, 0.0)
+    return last_seen > 0.0 and (ts - last_seen) <= COMMAND_LISTENER_ONLINE_SEC
+
+
+def create_locate_batch(user: dict, target_devices: list) -> dict:
+    """为一组已授权目标设备创建或复用实时定位指令，并立即唤醒长轮询通道"""
+    now = time.time()
+    batch_id = f"req_{secrets.token_hex(6)}"
+    entries = []
+
+    with cmd_lock:
+        _prune_old_batches_unlocked(now)
+        for d in target_devices:
+            uid = d["unique_id"]
+            listener_online = (
+                device_poll_last_seen.get(uid, 0.0) > 0.0
+                and (now - device_poll_last_seen.get(uid, 0.0)) <= COMMAND_LISTENER_ONLINE_SEC
+            )
+            existing = pending_locate_cmds.get(uid)
+            reused = False
+
+            if existing and now < existing["expires_at"] and existing["status"] in ("pending", "delivered"):
+                cmd = existing
+                reused = True
+            elif (
+                existing
+                and existing["status"] == "completed"
+                and (now - existing["completed_at"]) < LOCATE_COOLDOWN_SEC
+            ):
+                cmd = existing
+                reused = True
+            else:
+                cmd = {
+                    "request_id": f"cmd_{secrets.token_hex(6)}",
+                    "unique_id": uid,
+                    "device_id": d["id"],
+                    "device_name": d["name"],
+                    "requested_by": user["name"],
+                    "created_at": now,
+                    "expires_at": now + LOCATE_CMD_TTL_SEC,
+                    "delivered_at": 0.0,
+                    "completed_at": 0.0,
+                    "status": "pending",
+                }
+                pending_locate_cmds[uid] = cmd
+                cond = _get_device_cond_unlocked(uid)
+                cond.notify_all()
+
+            entries.append(
+                {
+                    "deviceId": d["id"],
+                    "uniqueId": uid,
+                    "name": d["name"],
+                    "requestId": cmd["request_id"],
+                    "cmdRef": cmd,
+                    "reused": reused,
+                    "listenerOnline": listener_online,
+                }
+            )
+
+        locate_batches[batch_id] = {
+            "batch_id": batch_id,
+            "user_id": user["id"],
+            "created_at": now,
+            "expires_at": now + LOCATE_CMD_TTL_SEC,
+            "entries": entries,
+        }
+
+    names = "、".join(e["name"] for e in entries)
+    add_event("CMD", f"{user['name']} 发起实时定位 → {names}")
+    return get_locate_batch_status(batch_id, user)
+
+
+def get_locate_batch_status(batch_id: str, user: dict):
+    now = time.time()
+    with cmd_lock:
+        batch = locate_batches.get(batch_id)
+        if not batch:
+            return None
+        if not user["is_admin"] and batch["user_id"] != user["id"]:
+            return "forbidden"
+
+        targets = []
+        completed_count = 0
+        active_count = 0
+        for e in batch["entries"]:
+            cmd = e["cmdRef"]
+            st = cmd["status"]
+            if st in ("pending", "delivered") and now >= cmd["expires_at"]:
+                st = "expired"
+                cmd["status"] = "expired"
+            if st == "completed":
+                completed_count += 1
+            elif st in ("pending", "delivered"):
+                active_count += 1
+
+            uid = e["uniqueId"]
+            listener_online = (
+                device_poll_last_seen.get(uid, 0.0) > 0.0
+                and (now - device_poll_last_seen.get(uid, 0.0)) <= COMMAND_LISTENER_ONLINE_SEC
+            )
+            targets.append(
+                {
+                    "deviceId": e["deviceId"],
+                    "uniqueId": uid,
+                    "name": e["name"],
+                    "requestId": e["requestId"],
+                    "status": st,
+                    "reused": e["reused"],
+                    "listenerOnline": listener_online,
+                }
+            )
+
+        total = len(targets)
+        done = (total == 0) or (active_count == 0) or (now >= batch["expires_at"])
+        return {
+            "ok": True,
+            "batchId": batch_id,
+            "done": done,
+            "completedCount": completed_count,
+            "totalCount": total,
+            "targets": targets,
+        }
+
+
+def poll_device_locate_command(unique_id: str, wait_sec: int) -> dict:
+    """被守护设备调用的长轮询接口：无指令时挂起最多 wait_sec 秒，有指令瞬间唤醒返回"""
+    wait_sec = max(0, min(MAX_LONG_POLL_SEC, wait_sec))
+    deadline = time.time() + wait_sec
+
+    with cmd_lock:
+        cond = _get_device_cond_unlocked(unique_id)
+        while True:
+            now = time.time()
+            device_poll_last_seen[unique_id] = now
+
+            cmd = pending_locate_cmds.get(unique_id)
+            if cmd and cmd["status"] == "pending":
+                if now < cmd["expires_at"]:
+                    cmd["status"] = "delivered"
+                    cmd["delivered_at"] = now
+                    return {
+                        "hasCommand": True,
+                        "action": "locate",
+                        "requestId": cmd["request_id"],
+                        "requestedBy": cmd["requested_by"],
+                    }
+                else:
+                    cmd["status"] = "expired"
+
+            if server_stopping:
+                return {"hasCommand": False}
+            remaining = deadline - now
+            if remaining <= 0:
+                return {"hasCommand": False}
+            cond.wait(timeout=remaining)
+
+
+def mark_locate_command_completed(unique_id: str) -> None:
+    """当设备上报新坐标后，自动将该设备的活跃点名指令标记为已完成"""
+    now = time.time()
+    with cmd_lock:
+        cmd = pending_locate_cmds.get(unique_id)
+        if cmd and cmd["status"] in ("pending", "delivered") and now <= cmd["expires_at"] + 10.0:
+            cmd["status"] = "completed"
+            cmd["completed_at"] = now
+
+
+def wake_all_command_pollers() -> None:
+    global server_stopping
+    with cmd_lock:
+        server_stopping = True
+        for cond in device_conds.values():
+            cond.notify_all()
 
 
 def is_ip_rate_limited(ip: str) -> bool:
@@ -988,10 +1198,58 @@ class WebApiHandler(BaseHTTPRequestHandler):
                         "name": d["name"],
                         "uniqueId": d["unique_id"],
                         "status": "online" if online else "offline",
+                        "commandOnline": is_command_listener_online(d["unique_id"], now_ts),
                         "lastUpdate": d["last_update"] or None,
                     }
                 )
             self._send_json(200, payload)
+            return
+
+        # 3b. 被守护设备长轮询指令接口（支持 Basic Auth 或 REPORT_TOKEN）
+        if path == "/api/device/command":
+            qs = urllib.parse.parse_qs(parsed.query)
+            unique_id = (qs.get("id") or qs.get("deviceid") or [""])[0].strip()
+            if not unique_id or len(unique_id) > 64:
+                self._send_json(400, {"error": "Missing or invalid id"})
+                return
+
+            auth_header = self.headers.get("Authorization", "")
+            authed_user = authenticate_basic(auth_header) if auth_header else None
+            cfg = get_runtime_settings()
+            expected_token = cfg["report_token"]
+            if not authed_user and expected_token:
+                provided_token = (
+                    (qs.get("token") or [""])[0].strip()
+                    or self.headers.get("X-Report-Token", "").strip()
+                )
+                if not provided_token or not hmac.compare_digest(provided_token, expected_token):
+                    self._send_json(401, {"error": "Unauthorized command poller"})
+                    return
+
+            wait_s = (qs.get("wait") or ["25"])[0].strip()
+            wait_sec = int(wait_s) if wait_s.isdigit() else 25
+            result = poll_device_locate_command(unique_id, wait_sec)
+            self._send_json(200, result)
+            return
+
+        # 3c. 查询实时定位点名进度
+        if path == "/api/commands/status":
+            user = self._require_auth()
+            if not user:
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            batch_id = (qs.get("batchId") or [""])[0].strip()
+            if not batch_id:
+                self._send_json(400, {"error": "batchId is required"})
+                return
+            res = get_locate_batch_status(batch_id, user)
+            if res is None:
+                self._send_json(404, {"error": "Batch not found"})
+                return
+            if res == "forbidden":
+                self._send_json(403, {"error": "Forbidden"})
+                return
+            self._send_json(200, res)
             return
 
         # 4. Traccar 兼容最新定位 API
@@ -1064,6 +1322,60 @@ class WebApiHandler(BaseHTTPRequestHandler):
         is_gps_path, path_token = extract_gps_token_from_path(path)
         if is_gps_path or path in ("", "/"):
             handle_gps_report_request(self, parsed, path_token=path_token)
+            return
+
+        # 1b. 发起实时定位（点名单台或全部已授权家人设备）
+        if path == "/api/commands/locate":
+            user = self._require_auth()
+            if not user:
+                return
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length > MAX_BODY_BYTES:
+                self._send_json(413, {"ok": False, "message": "Payload Too Large"})
+                return
+            raw_body = self.rfile.read(length).decode("utf-8", errors="ignore") if length > 0 else ""
+            req_data = {}
+            if raw_body.strip():
+                try:
+                    req_data = json.loads(raw_body)
+                    if not isinstance(req_data, dict):
+                        req_data = {}
+                except Exception:
+                    qs_body = urllib.parse.parse_qs(raw_body)
+                    req_data = {k: v[0] for k, v in qs_body.items() if v}
+
+            auth_devs = get_authorized_devices(user)
+            if not auth_devs:
+                self._send_json(400, {"ok": False, "message": "当前账号下暂无授权设备"})
+                return
+
+            req_dev_id = req_data.get("deviceId")
+            req_uid = str(req_data.get("uniqueId") or "").strip()
+            exclude_uid = str(req_data.get("excludeUniqueId") or "").strip()
+
+            targets = []
+            if req_dev_id is not None and str(req_dev_id).strip() != "":
+                try:
+                    target_id = int(req_dev_id)
+                except ValueError:
+                    self._send_json(400, {"ok": False, "message": "无效的 deviceId"})
+                    return
+                targets = [d for d in auth_devs if d["id"] == target_id]
+                if not targets:
+                    self._send_json(403, {"ok": False, "message": "无权向该设备发起定位请求"})
+                    return
+            elif req_uid:
+                targets = [d for d in auth_devs if d["unique_id"] == req_uid]
+                if not targets:
+                    self._send_json(403, {"ok": False, "message": "无权向该设备发起定位请求"})
+                    return
+            else:
+                # 定位所有可见家人（若有其他家人设备则自动跳过发起者本机，仅 1 台时仍允许自测）
+                others = [d for d in auth_devs if d["unique_id"] != exclude_uid] if exclude_uid else auth_devs
+                targets = others if others else auth_devs
+
+            res = create_locate_batch(user, targets)
+            self._send_json(200, res)
             return
 
         if not path.startswith("/admin/"):
@@ -1453,6 +1765,7 @@ def render_admin_html(host_header: str, flash: str = "") -> str:
   .ev-t {{ color:#9CA3AF; margin-right:6px; font-family:monospace; }}
   .ev-k {{ display:inline-block; padding:1px 6px; border-radius:4px; font-size:11px; font-weight:600; }}
   .ev-gps {{ background:#ECFDF5; color:#059669; }}
+  .ev-cmd {{ background:#EFF6FF; color:#0A59F7; }}
   .ev-warn, .ev-auth {{ background:#FEF2F2; color:#DC2626; }}
   .log-box {{ background:#0F172A; color:#E2E8F0; padding:10px; border-radius:8px; font-size:11px; overflow-x:auto; white-space:pre-wrap; }}
 </style>
@@ -1605,6 +1918,7 @@ def main():
 
     def _shutdown_handler(signum, _frame):
         logger.info("收到退出信号(%s)，正在安全关闭服务端...", signum)
+        wake_all_command_pollers()
         threading.Thread(target=web_server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown_handler)
@@ -1626,6 +1940,7 @@ def main():
     except KeyboardInterrupt:
         logger.info("收到中断信号，正在安全关闭服务端...")
     finally:
+        wake_all_command_pollers()
         if gps_server:
             gps_server.shutdown()
             gps_server.server_close()

@@ -15,6 +15,7 @@ data class FamilyMember(
     val uniqueId: String,
     val name: String,
     val online: Boolean,
+    val commandOnline: Boolean = false,
     val lat: Double,
     val lon: Double,
     val battery: Int,

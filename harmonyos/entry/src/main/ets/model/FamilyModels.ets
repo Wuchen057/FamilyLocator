@@ -27,6 +27,7 @@ export interface TraccarDevice {
   name: string;
   uniqueId: string;
   status: string;
+  commandOnline?: boolean;
   lastUpdate?: string;
 }
 
@@ -50,6 +51,7 @@ export interface FamilyMember {
   uniqueId: string;
   name: string;
   online: boolean;
+  commandOnline: boolean;
   lat: number;
   lon: number;
   battery: number;
@@ -62,6 +64,32 @@ export interface FetchMembersResult {
   ok: boolean;
   members: Array<FamilyMember>;
   message: string;
+}
+
+export interface LocateTargetStatus {
+  deviceId: number;
+  uniqueId: string;
+  name: string;
+  status: string;
+  listenerOnline: boolean;
+}
+
+export interface LocateBatchResult {
+  ok: boolean;
+  batchId: string;
+  done: boolean;
+  completedCount: number;
+  totalCount: number;
+  targets: Array<LocateTargetStatus>;
+  message: string;
+}
+
+export interface DeviceCommandResult {
+  hasCommand: boolean;
+  action: string;
+  requestId: string;
+  requestedBy: string;
+  error: string;
 }
 
 export function getProviderTitle(id: MapProviderId): string {

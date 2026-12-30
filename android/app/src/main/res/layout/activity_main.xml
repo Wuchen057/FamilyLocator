@@ -149,7 +149,7 @@
                 android:layout_height="wrap_content"
                 android:layout_gravity="bottom|end"
                 android:layout_marginEnd="14dp"
-                android:layout_marginBottom="146dp"
+                android:layout_marginBottom="212dp"
                 android:orientation="vertical">
 
                 <TextView
@@ -200,13 +200,58 @@
                     android:textSize="19sp" />
             </LinearLayout>
 
-            <!-- 底部家人卡片轮播 + 未配置提示条 -->
+            <!-- 底部实时点名条 + 家人卡片轮播 + 未配置提示条 -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_gravity="bottom"
                 android:layout_marginBottom="14dp"
                 android:orientation="vertical">
+
+                <LinearLayout
+                    android:id="@+id/locateAllBar"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="14dp"
+                    android:paddingBottom="6dp"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/btnLocateAll"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:background="@drawable/bg_pill_glass"
+                        android:backgroundTint="#0A59F7"
+                        android:elevation="6dp"
+                        android:gravity="center"
+                        android:paddingStart="14dp"
+                        android:paddingEnd="14dp"
+                        android:text="📡 实时获取家人位置"
+                        android:textColor="#FFFFFF"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tvLocateProgress"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_pill_glass"
+                        android:elevation="4dp"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp"
+                        android:paddingTop="6dp"
+                        android:paddingBottom="6dp"
+                        android:textColor="#1F2937"
+                        android:textSize="11sp"
+                        android:visibility="gone" />
+                </LinearLayout>
 
                 <HorizontalScrollView
                     android:id="@+id/memberCardsScroll"
