@@ -136,6 +136,36 @@ start_frp() {
   log "樱花 FRP 已启动 (PID $!)"
 }
 
+check_internet() {
+  if [ -n "$PYTHON_BIN" ]; then
+    "$PYTHON_BIN" -c "import socket; s=socket.create_connection(('223.5.5.5', 53), timeout=3); s.close()" >/dev/null 2>&1
+    return $?
+  fi
+  if command -v ping >/dev/null 2>&1; then
+    ping -c 1 -W 2 223.5.5.5 >/dev/null 2>&1
+    return $?
+  fi
+  return 0
+}
+
+is_frp_log_stuck() {
+  if [ ! -f "$FRP_LOG" ]; then
+    return 1
+  fi
+  # 检查最近 12 行日志：若全为连接/登录错误且无成功提示，判定为僵死
+  local recent
+  recent="$(tail -n 12 "$FRP_LOG" 2>/dev/null || true)"
+  if [ -z "$recent" ]; then
+    return 1
+  fi
+  if printf '%s\n' "$recent" | grep -qiE 'start proxy success|隧道启动成功|login to server success'; then
+    return 1
+  fi
+  local err_cnt
+  err_cnt="$(printf '%s\n' "$recent" | grep -ciE 'error|failed|timeout|eof|refused|broken pipe|disconnected|连接失败|错误' || echo 0)"
+  [ "$err_cnt" -ge 5 ]
+}
+
 check_health() {
   if command -v curl >/dev/null 2>&1; then
     curl -fsS --max-time 5 "http://127.0.0.1:${WEB_PORT}/api/health" >/dev/null 2>&1
@@ -245,9 +275,30 @@ start_frp
 health_fails=0
 loop_count=0
 frp_warned=0
+net_was_down=0
+last_frp_restart_ts=0
 
 while true; do
   rotate_if_large "$WATCHDOG_LOG" 1048576
+
+  # 0. 每 2 轮（约 60 秒）执行一次轻量 Wi-Fi 心跳保活，检测断网恢复并补申唤醒锁
+  if [ $((loop_count % 2)) -eq 0 ]; then
+    if check_internet; then
+      if [ "$net_was_down" -eq 1 ]; then
+        net_was_down=0
+        log "检测到网络从断开状态恢复，主动重启樱花 FRP 以秒级重连..."
+        if [ "$ENABLE_SAKURA_FRP" = "1" ] && [ -n "$SAKURA_FRP_ARGS" ]; then
+          start_frp || true
+          last_frp_restart_ts="$(date +%s)"
+        fi
+      fi
+    else
+      if [ "$net_was_down" -eq 0 ]; then
+        log "警告：检测到外网连接中断（Wi-Fi 断开或路由器重拨），等待网络恢复..."
+      fi
+      net_was_down=1
+    fi
+  fi
 
   # 1. 监控 family_server.py
   if ! is_pid_running "$SERVER_PID_FILE"; then
@@ -268,7 +319,7 @@ while true; do
     fi
   fi
 
-  # 2. 监控樱花 FRP (frpc)
+  # 2. 监控樱花 FRP (frpc)（含节点报错僵死自愈，冷却 180 秒防止频繁重启）
   if [ "$ENABLE_SAKURA_FRP" = "1" ]; then
     if [ -z "$SAKURA_FRP_ARGS" ]; then
       if [ "$frp_warned" -eq 0 ]; then
@@ -278,12 +329,23 @@ while true; do
     elif ! is_pid_running "$FRP_PID_FILE"; then
       log "检测到樱花 FRP 未运行，正在自动拉起..."
       start_frp || true
+      last_frp_restart_ts="$(date +%s)"
+    elif [ "$net_was_down" -eq 0 ] && is_frp_log_stuck; then
+      now_ts="$(date +%s)"
+      if [ $((now_ts - last_frp_restart_ts)) -ge 180 ]; then
+        log "检测到樱花 FRP 日志连续连接异常，自动重启 frpc 尝试自愈..."
+        start_frp || true
+        last_frp_restart_ts="$now_ts"
+      fi
     fi
   fi
 
-  # 3. 定期巡检电池/温度与每日备份（每 20 轮约 10 分钟检查一次）
+  # 3. 定期巡检电池/温度、重申防休眠唤醒锁与每日备份（每 20 轮约 10 分钟检查一次）
   loop_count=$((loop_count + 1))
   if [ $((loop_count % 20)) -eq 1 ]; then
+    if command -v termux-wake-lock >/dev/null 2>&1; then
+      termux-wake-lock 2>/dev/null || true
+    fi
     check_battery_alert
     run_daily_backup
   fi

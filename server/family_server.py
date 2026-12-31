@@ -15,6 +15,7 @@ FamilyLocator 轻量级定位服务端（专为闲置安卓手机 Termux + 樱�
 import base64
 import collections
 import datetime
+import gzip
 import hashlib
 import hmac
 import html
@@ -1201,25 +1202,42 @@ class WebApiHandler(BaseHTTPRequestHandler):
         xff = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
         return xff or self.client_address[0]
 
+    def _accepts_gzip(self) -> bool:
+        return "gzip" in self.headers.get("Accept-Encoding", "").lower()
+
     def _send_json(self, code: int, obj):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        use_gzip = len(data) >= 1024 and self._accepts_gzip()
+        if use_gzip:
+            data = gzip.compress(data, compresslevel=6)
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
+        self.wfile.flush()
 
     def _send_html(self, code: int, text: str):
         data = text.encode("utf-8")
+        use_gzip = self._accepts_gzip()
+        if use_gzip:
+            data = gzip.compress(data, compresslevel=6)
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(data)
+        self.wfile.flush()
 
     def _require_auth(self, admin_only: bool = False):
         ip = self._client_ip()
